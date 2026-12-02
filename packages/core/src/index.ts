@@ -4,17 +4,19 @@ import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { BracketParameters, ChangeHoleInput, CreateBracketInput, EnvironmentStatus, ModelInspection,
   ModelVersion, PreviewScene, ImportModelInput, EditModelInput, ExportModelInput, ModelExport, ModelCapabilities, ModelOperation,
-  CreateAssemblyInput, EditAssemblyInput, AssemblyInstance, AssemblyJoint } from '../../contracts/src/index.js';
+  CreateAssemblyInput, EditAssemblyInput, AssemblyInstance, AssemblyJoint, CreateDrawingInput, DrawingRecord, DrawingFormat } from '../../contracts/src/index.js';
 import { findFreeCad, launchBridge, BridgeRpcError, type Bridge, type LaunchOptions } from './bridge.js';
 import { VersionStore, type StoredVersion, type EditorRecord, type JobRecord, type ModelEvent } from './store.js';
 import { installFreeCad } from './install.js';
 import { durableWrite, syncDirectory } from './files.js';
 import { assemblyDefinition, assemblyId, assemblyPlacement, assertAssembly, assertAssemblyResult, assertGeometryReference } from './assembly.js';
+import { assertDrawingInspection, drawingFile, drawingFormat, DrawingPublicationDeferredError, executeDrawing, recoverDrawings, validateDrawingInput } from './drawing.js';
 
 export { VersionStore } from './store.js';
 export type { EditorRecord, JobRecord, ModelEvent } from './store.js';
 export { launchBridge, findFreeCad } from './bridge.js';
 export { assertAssembly, assertAssemblyResult } from './assembly.js';
+export { assertDrawingInspection } from './drawing.js';
 
 export interface ServiceOptions {
   dataDir: string;
@@ -87,13 +89,16 @@ export class FreeCadService {
   private readonly installationController = new AbortController();
   private recoveryWarnings: string[] = [];
   private verifiedExports = new Map<string, { path: string; fileName: string; mimeType: string; size: number; mtimeMs: number; ctimeMs: number }>();
+  private verifiedDrawings = new Map<string, { path: string; fileName: string; mimeType: string; sha256: string; size: number; mtimeMs: number; ctimeMs: number }>();
 
   constructor(private readonly options: ServiceOptions) {
     this.dataDir = resolve(options.dataDir);
     this.store = new VersionStore(this.dataDir);
     const ownDir = dirname(fileURLToPath(import.meta.url));
     this.bridgeDir = resolve(options.bridgeDir ?? join(ownDir, ownDir.endsWith(`${process.platform === 'win32' ? '\\' : '/'}dist`) ? '../python' : '../../../python'));
-    this.ready = this.recoverPublications().catch(error => {
+    this.ready = this.recoverPublications().then(async () => {
+      this.recoveryWarnings.push(...await recoverDrawings(this.dataDir, this.store));
+    }).catch(error => {
       // Startup may precede the first RPC caller. Retain a diagnosable warning
       // instead of letting a filesystem recovery error become an unhandled rejection.
       this.recoveryWarnings.push(`Publication recovery could not start: ${message(error)}`);
@@ -413,6 +418,64 @@ export class FreeCadService {
 
   async listVersions(sessionId: string): Promise<ModelVersion[]> {
     await this.admit(sessionId); return this.store.list(sessionId);
+  }
+  async createDrawing(input: CreateDrawingInput): Promise<DrawingRecord> {
+    await this.admit(input.sessionId);
+    this.assertTurn(input.presentationTurn);
+    validateDrawingInput(input);
+    const source = this.store.get(input.sessionId, input.versionId);
+    const preview = await this.getPreview(input.sessionId, input.versionId);
+    if (!preview.meshes.length || preview.meshes.some(mesh => mesh.geometryKind === 'mesh')) throw new Error('TechDraw requires CAD geometry; mesh drawing is unsupported');
+    this.assertSession(input.sessionId);
+    const jobId = randomUUID(), controller = new AbortController();
+    const signal = input.signal ? AbortSignal.any([controller.signal, input.signal]) : controller.signal;
+    signal.throwIfAborted();
+    this.active.set(jobId, controller);
+    return this.track((async () => {
+      try {
+        return await executeDrawing({ dataDir: this.dataDir, store: this.store, source, preview, input, jobId, signal,
+          launch: async (jobDir, signal) => (this.options.launch ?? launchBridge)({ executable: await this.executable(signal), bridgeDir: this.bridgeDir, jobDir, signal }) });
+      } catch (error) {
+        if (error instanceof DrawingPublicationDeferredError) this.recoveryWarnings.push(error.message);
+        throw error;
+      } finally { this.active.delete(jobId); }
+    })());
+  }
+  async listDrawings(sessionId: string): Promise<DrawingRecord[]> {
+    await this.admit(sessionId); return this.store.listDrawings(sessionId);
+  }
+  async getDrawing(sessionId: string, drawingId: string): Promise<DrawingRecord> {
+    await this.admit(sessionId); return this.store.publicDrawing(this.store.getDrawing(sessionId, drawingId));
+  }
+  async getDrawingFile(sessionId: string, drawingId: string, format: DrawingFormat): Promise<{ path: string; fileName: string; mimeType: string; sha256: string }> {
+    await this.admit(sessionId); return drawingFile(this.dataDir, this.store, sessionId, drawingId, format);
+  }
+  async getDrawingChunk(sessionId: string, drawingId: string, format: DrawingFormat, offset: number): Promise<{
+    data: string; offset: number; total: number; eof: boolean; fileName: string; mimeType: string; sha256: string;
+  }> {
+    await this.admit(sessionId); drawingFormat(format);
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid drawing chunk offset');
+    const key = JSON.stringify([sessionId, drawingId, format]);
+    let verified = this.verifiedDrawings.get(key);
+    if (!verified) {
+      const file = await this.getDrawingFile(sessionId, drawingId, format), info = await stat(file.path);
+      verified = { ...file, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs };
+      if (this.verifiedDrawings.size >= 32) this.verifiedDrawings.delete(this.verifiedDrawings.keys().next().value!);
+      this.verifiedDrawings.set(key, verified);
+    }
+    const handle = await open(verified.path, 'r');
+    try {
+      const info = await handle.stat();
+      if (info.size !== verified.size || info.mtimeMs !== verified.mtimeMs || info.ctimeMs !== verified.ctimeMs) {
+        this.verifiedDrawings.delete(key); throw new Error('Drawing changed after verification; download it again');
+      }
+      if (offset > info.size) throw new Error('Drawing chunk is beyond the end of the file');
+      const bytes = Buffer.alloc(Math.min(64 * 1024, info.size - offset));
+      const { bytesRead } = await handle.read(bytes, 0, bytes.length, offset);
+      if (bytesRead !== bytes.length) throw new Error('Drawing was truncated while downloading');
+      return { data: bytes.toString('base64'), offset, total: info.size, eof: offset + bytesRead === info.size,
+        fileName: verified.fileName, mimeType: verified.mimeType, sha256: verified.sha256 };
+    } finally { await handle.close(); }
   }
   async getVersion(sessionId: string, versionId: string): Promise<ModelVersion> {
     await this.admit(sessionId); return this.store.publicVersion(this.store.get(sessionId, versionId));

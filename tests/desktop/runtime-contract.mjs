@@ -106,7 +106,7 @@ try {
   await ctx.plugin(nativeExecutor);
   await ctx.plugin({ name: 'desktop-contract-freecad', inject: ['tools', 'agents'], apply: (owned) => installHost(owned, service) });
   await check('installed Cordis and native executor persist plugin fixed-version metadata', async () => {
-    assert.deepEqual(ctx.tools.schemas().map((tool) => tool.name).sort(), ['freecad_cancel_job', 'freecad_change_hole', 'freecad_create_assembly', 'freecad_create_bracket', 'freecad_edit_assembly', 'freecad_edit_model', 'freecad_export_model', 'freecad_files', 'freecad_formats', 'freecad_import_model', 'freecad_inspect', 'freecad_jobs', 'freecad_list_versions', 'freecad_open_editor', 'freecad_status']);
+    assert.deepEqual(ctx.tools.schemas().map((tool) => tool.name).sort(), ['freecad_cancel_job', 'freecad_change_hole', 'freecad_create_assembly', 'freecad_create_bracket', 'freecad_create_drawing', 'freecad_edit_assembly', 'freecad_edit_model', 'freecad_export_model', 'freecad_files', 'freecad_formats', 'freecad_import_model', 'freecad_inspect', 'freecad_inspect_drawing', 'freecad_jobs', 'freecad_list_versions', 'freecad_open_editor', 'freecad_status']);
     const session = Session.create(SessionId(version.sessionId));
     session.append('turn/start', { turn: 1 });
     const result = await ctx.tools.execute({
@@ -167,7 +167,7 @@ try {
     const chunk = await shared.fetch(request('freecad/export-chunk', chunkPayload), ctx.connection.browserPeer);
     assert.equal(Buffer.from((await chunk.json()).result.value.data, 'base64').toString(), 'STEP fixture');
     assert.equal((await shared.fetch(request('freecad/export-chunk', chunkPayload), { principal: { kind: 'guest' } })).status, 403);
-    assert.equal(ctx.tools.schemas().length, 15);
+    assert.equal(ctx.tools.schemas().length, 17);
   });
 } finally { await ctx.fiber.dispose(); }
 assert.equal(disposeCalls, 1);

@@ -2,7 +2,7 @@
 
 面向 DeepSeek Harness 的 FreeCAD 建模插件。通过对话和模型引用完成零件、装配与工程图工作，在会话中直接预览，并可在右侧面板放大查看。
 
-当前提供 `0.5.0` 开发版本，优先通过 DSH Desktop 官方插件管理器安装。支持参数化支架、模型附件导入、数值参数修改、实体圆柱切除、位移和网格缩放，原生固定/旋转关节装配，以及聊天/右栏三维预览、按固定版本导出、人工保存同步和恢复。自动任务在后台执行；明确人工接手才打开 FreeCAD 窗口。完整首版范围仍按 PRD 分阶段推进。
+当前提供 `0.5.0` 开发版本，优先通过 DSH Desktop 官方插件管理器安装。支持参数化支架、模型附件导入、数值参数修改、实体圆柱切除、位移和网格缩放，原生固定/旋转关节装配、绑定固定源版本的 TechDraw 三视图与尺寸标注，以及聊天/右栏三维预览和二维图纸、按固定版本导出、人工保存同步和恢复。自动任务在后台执行；明确人工接手才打开 FreeCAD 窗口。完整首版范围仍按 PRD 分阶段推进。
 
 版本号不随技术阶段跳升；同版构建通过安装包内容哈希区分。达到 [真实可用的发布标准](docs/release-policy.md) 后才发布 1.0。
 
@@ -27,6 +27,7 @@
 - [桌面端官方安装指南](docs/desktop-install.md)：通过 Desktop 自带插件管理器安装、启用与试用。
 - [桌面端验收记录](docs/desktop-acceptance.md)：真实 Agent 建模、聊天预览、放大预览及选孔引用修改的实测结果。
 - [0.5 原生装配](docs/assembly.md)：零件实例、关节、引用修改与依赖恢复的范围。
+- [0.5 工程图](docs/drawings.md)：原生三视图、真实尺寸、固定来源版本、SVG 与 FCStd 导出。
 - [版本与发布标准](docs/release-policy.md)：0.5 构建管理与 1.0 的真实验收门槛。
 - [附件导入与导出](docs/model-files.md)：文件格式、实际编辑能力、下载和验证边界。
 - [阶段 4 验证记录](docs/stage4-validation.md)：人工保存、并发版本、恢复和取消的历史验证与范围。
@@ -52,6 +53,7 @@ pnpm setup:freecad
 pnpm test:integration
 pnpm test:stage5
 pnpm test:stage6
+pnpm test:stage7
 pnpm exec tsdown --config tests/browser/tsdown.config.ts
 pnpm exec playwright test -c tests/browser/playwright.config.ts
 pnpm pack:dev
@@ -70,6 +72,8 @@ pnpm pack:dev
 - `freecad_export_model`：导出指定版本，亦可在模型卡点击「导出」下载。
 - `freecad_create_assembly`：从当前会话的固定零件版本创建自包含原生装配，支持固定和旋转关节。
 - `freecad_edit_assembly`：携带准确实例引用调整关节偏移，重新求解并发布新版本。
+- `freecad_create_drawing`：从指定实体或本插件装配版本生成 A4 三视图及可验证的实际尺寸。
+- `freecad_inspect_drawing`：检查图纸来源、视图、尺寸和下载文件，或列出当前会话图纸。
 - `freecad_status`：查询本机环境。
 - `freecad_create_bracket`：创建带可编辑参数的 L 支架。
 - `freecad_change_hole`：从精确版本修改安装孔孔径，可携带孔内壁引用。
@@ -79,7 +83,7 @@ pnpm pack:dev
 - `freecad_jobs`：查询任务与人工编辑窗口状态。
 - `freecad_cancel_job`：取消当前会话的 Agent 或保存校验任务，不关闭人工窗口。
 
-导入使用原生工程、实体/曲面、网格各自已有的能力，不重建缺失的参数历史。文件上限 128 MiB，支持本插件创建的自包含原生装配；任意第三方链接装配、外部依赖与嵌套装配暂不支持。通用任意 Python 建模和工程图仍待开发。只有原有支架操作启用最多两轮重算/重建修复；一般导入与编辑失败时报告检查结果，保留原件。后台任务不显示桌面窗口，后台平台不可用时报告错误，不自动弹窗；人工窗口由用户自行关闭。
+导入使用原生工程、实体/曲面、网格各自已有的能力，不重建缺失的参数历史。文件上限 128 MiB，支持本插件创建的自包含原生装配；任意第三方链接装配、外部依赖与嵌套装配暂不支持。工程图当前支持固定 A4 横向第三角三视图和外形／可匹配圆形直径标注；多页、剖视、公差和自动排版尚未实现，见 [工程图范围](docs/drawings.md)。通用任意 Python 建模仍待开发。只有原有支架操作启用最多两轮重算/重建修复；一般导入与编辑失败时报告检查结果，保留原件。后台任务不显示桌面窗口，后台平台不可用时报告错误，不自动弹窗；人工窗口由用户自行关闭。
 
 原生引用插入已接入。DSH 当前公开接口缺少按引用身份删除的方法，因此需要移除旧引用的 Ctrl 减选、空白清空或替换选择会明确提示先在输入框删除卡片，高亮与实际待发引用保持一致。完整交互仍待 [宿主引用接口补齐](packages/client/HOST-REFERENCE-API.md)。独立三维组件的这些手势已通过浏览器测试，不能将其等同于 DSH 草稿联动已全部完成。
 

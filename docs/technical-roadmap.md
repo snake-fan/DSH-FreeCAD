@@ -138,7 +138,7 @@ Agent 提交比较启动时的当前版本。若人工保存已经推进它，�
 
 装配使用内建 Assembly，而非只记录零件的摆放矩阵。第一批建议验证固定、同轴和贴合等关系，通过该版本支持的关节/约束组合表达；检查求解状态与实际位置。实例使用独立 ID，`App::Link` 的外部文件与参数对象纳入版本依赖。0.5 当前实现将已归档的零件版本及参数图内嵌到自包含装配，任意第三方外部链接与嵌套装配仍未支持，见 [装配范围](assembly.md)。该关系清单是实施样例，不是声称任意配合已支持。
 
-工程图计划在具备 Gui 模块的后台 FreeCAD 进程中调用 TechDraw / TechDrawGui（后台兼容仍需阶段 7 验证，不允许失败后自动弹窗），保留图纸对象、模板、来源版本及标注引用。建议先做主视、俯视、等轴测及孔径/线性尺寸，用 SVG 在会话或面板中预览，导出使用目标环境已有能力。绘图视图比例和单位必须与尺寸数值分开验证，不能靠截图读数。
+阶段 7 已在具备 Gui 模块的 offscreen FreeCAD 进程中接入 TechDraw / TechDrawGui，不允许失败后自动弹窗。当前采用 A4 横向第三角主视、俯视、右视三视图，保留原生页面、模板、固定来源版本及线性／直径标注引用；以 SVG 在会话和右栏预览，导出 SVG 与 FCStd。真实集成分别检查原生尺寸、比例、来源版本与独立文件重开；浏览器另检查可见范围和排版，不靠截图证明数值。范围及后续制图能力见 [工程图](drawings.md)。
 
 ### 4.6 安装与交付
 
@@ -175,7 +175,7 @@ DSH 接入依据来自本机官方 npm 包文档和类型，详见架构文档�
 - [FreeCAD 启动配置](https://github.com/FreeCAD/FreeCAD-documentation/blob/main/wiki/Start_up_and_Configuration.md)：额外模块路径、独立配置与启动参数的候选机制。
 - [FreeCAD TopoShape API](https://freecad.github.io/API/db/d71/classPart_1_1TopoShapePy.html)：网格化接口；逐面映射仍由插件实现并验证。
 - [Sketcher scripting](https://github.com/FreeCAD/FreeCAD-documentation/blob/main/wiki/Sketcher_scripting.md)、[Assembly 工作台](https://github.com/FreeCAD/FreeCAD-documentation/blob/main/wiki/Assembly_Workbench.md)：参数化建模和内建装配的能力依据。
-- [TechDraw API](https://github.com/FreeCAD/FreeCAD-documentation/blob/main/wiki/TechDraw_API.md)、[TechDrawGui API](https://github.com/FreeCAD/FreeCAD-documentation/blob/main/wiki/TechDrawGui_API.md)：视图、尺寸及图纸导出机制。[TechDrawGui 源码](https://github.com/FreeCAD/FreeCAD/blob/main/src/Mod/TechDraw/Gui/AppTechDrawGui.cpp)明确限制 console-only 加载，因此主路线保留 Gui 运行时；R32 要求自动任务使用后台平台，TechDraw 后台兼容仍待实际验证。
+- [TechDraw API](https://github.com/FreeCAD/FreeCAD-documentation/blob/main/wiki/TechDraw_API.md)、[TechDrawGui API](https://github.com/FreeCAD/FreeCAD-documentation/blob/main/wiki/TechDrawGui_API.md)：视图、尺寸及图纸导出机制。[TechDrawGui 源码](https://github.com/FreeCAD/FreeCAD/blob/main/src/Mod/TechDraw/Gui/AppTechDrawGui.cpp)明确限制 console-only 加载，因此主路线保留 Gui 运行时；R32 要求自动任务使用后台平台，当前固定三视图流程已在 macOS arm64 的后台环境实际验证，其他系统仍待实机验收。
 - [FreeCAD 官方下载](https://www.freecad.org/downloads.php)：安装器发行包来源；具体版本和架构须锁定。
 - [JSON-RPC 2.0](https://www.jsonrpc.org/specification)：请求/响应/通知结构；本机传输、认证、任务幂等属于插件设计。
 - [Playwright Projects](https://playwright.dev/docs/test-projects)：复用 Web 测试配置；不能替代 Desktop 宿主和真实 FreeCAD GUI 验证。

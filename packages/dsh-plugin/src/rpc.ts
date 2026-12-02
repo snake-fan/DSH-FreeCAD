@@ -2,7 +2,8 @@ import { clientRequestSchema, type ConnectionRpcHandler, type ConnectionRpcHandl
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { Readable } from 'node:stream';
-import type { EnvironmentStatus, ExportModelInput, ModelCapabilities, ModelExport, ModelVersion, PreviewScene } from '../../contracts/src/index.js';
+import type { DrawingFormat, DrawingRecord, EnvironmentStatus, ExportModelInput, ModelCapabilities, ModelExport, ModelVersion, PreviewScene } from '../../contracts/src/index.js';
+import { drawingFormat } from '../../core/src/drawing.js';
 import type { EditorRecord, JobRecord, ModelEvent } from '../../core/src/store.js';
 
 export interface FreeCadReadService {
@@ -30,6 +31,19 @@ export interface FreeCadExportService {
   }>;
 }
 
+export interface FreeCadDrawingService {
+  listDrawings(sessionId: string): Promise<DrawingRecord[]>;
+  getDrawing(sessionId: string, drawingId: string): Promise<DrawingRecord>;
+  getDrawingFile(sessionId: string, drawingId: string, format: DrawingFormat): Promise<{ path: string; fileName: string; mimeType: string; sha256: string }>;
+  getDrawingChunk(sessionId: string, drawingId: string, format: DrawingFormat, offset: number): Promise<{
+    data: string; offset: number; total: number; eof: boolean; fileName: string; mimeType: string; sha256: string;
+  }>;
+}
+
+export function drawingDownloadUrl(sessionId: string, drawingId: string, format: DrawingFormat): string {
+  return `/api/freecad/drawing-file?${new URLSearchParams({ sessionId, drawingId, format })}`;
+}
+
 export function exportDownloadUrl(sessionId: string, exportId: string): string {
   return `/api/freecad/export-file?${new URLSearchParams({ sessionId, exportId })}`;
 }
@@ -46,10 +60,11 @@ function readId(value: unknown, field: string): string {
 }
 
 const endpoints = ['freecad/status', 'freecad/list', 'freecad/preview', 'freecad/editors', 'freecad/jobs',
-  'freecad/events', 'freecad/open-editor', 'freecad/cancel-job', 'freecad/select-current', 'freecad/formats', 'freecad/export', 'freecad/export-chunk'];
+  'freecad/events', 'freecad/open-editor', 'freecad/cancel-job', 'freecad/select-current', 'freecad/formats', 'freecad/export', 'freecad/export-chunk',
+  'freecad/drawings', 'freecad/drawing', 'freecad/drawing-chunk'];
 
 /** Connection authenticates the peer; every operation also carries its exact session. */
-export function createReadHandler(service: FreeCadReadService & Partial<FreeCadWorkspaceService & FreeCadExportService>): ConnectionRpcHandler {
+export function createReadHandler(service: FreeCadReadService & Partial<FreeCadWorkspaceService & FreeCadExportService & FreeCadDrawingService>): ConnectionRpcHandler {
   return async (endpoint, payload, signal, peer) => {
     if (peer.principal.kind !== 'owner') return failure('FORBIDDEN', 'Only the local DSH owner can access FreeCAD models.');
     try {
@@ -91,6 +106,13 @@ export function createReadHandler(service: FreeCadReadService & Partial<FreeCadW
       } else if (endpoint === 'freecad/export-chunk' && service.getExportChunk) {
         if (!Number.isSafeInteger(args.offset) || Number(args.offset) < 0) throw new Error('offset must be a non-negative integer.');
         value = await service.getExportChunk(readId(args.sessionId, 'sessionId'), readId(args.exportId, 'exportId'), Number(args.offset));
+      } else if (endpoint === 'freecad/drawings' && service.listDrawings) {
+        value = await service.listDrawings(readId(args.sessionId, 'sessionId'));
+      } else if (endpoint === 'freecad/drawing' && service.getDrawing) {
+        value = await service.getDrawing(readId(args.sessionId, 'sessionId'), readId(args.drawingId, 'drawingId'));
+      } else if (endpoint === 'freecad/drawing-chunk' && service.getDrawingChunk) {
+        if (!Number.isSafeInteger(args.offset) || Number(args.offset) < 0) throw new Error('offset must be a non-negative integer.');
+        value = await service.getDrawingChunk(readId(args.sessionId, 'sessionId'), readId(args.drawingId, 'drawingId'), drawingFormat(args.format), Number(args.offset));
       } else {
         return failure('METHOD_NOT_FOUND', `Unknown FreeCAD endpoint: ${endpoint}`);
       }
@@ -103,7 +125,7 @@ export function createReadHandler(service: FreeCadReadService & Partial<FreeCadW
 }
 
 /** Exact routes coexist with Typert's singleton /api interceptor. All use RPC POST envelopes. */
-export function installReadRoutes(connection: HostConnectionHandle, service: FreeCadReadService & Partial<FreeCadWorkspaceService & FreeCadExportService>): void {
+export function installReadRoutes(connection: HostConnectionHandle, service: FreeCadReadService & Partial<FreeCadWorkspaceService & FreeCadExportService & FreeCadDrawingService>): void {
   const handler = createReadHandler(service);
   for (const endpoint of endpoints) {
     connection.fetch.register({
@@ -141,6 +163,23 @@ export function installReadRoutes(connection: HostConnectionHandle, service: Fre
         } catch (error) {
           return Response.json({ error: error instanceof Error ? error.message : 'Export file is not available.' }, { status: 404 });
         }
+      },
+    });
+  }
+  if (service.getDrawingFile) {
+    connection.fetch.register({ path: '/api/freecad/drawing-file', methods: ['GET'], requestBody: 'buffered',
+      async fetch(request) {
+        try {
+          const params = new URL(request.url).searchParams;
+          const file = await service.getDrawingFile!(readId(params.get('sessionId'), 'sessionId'), readId(params.get('drawingId'), 'drawingId'), drawingFormat(params.get('format')));
+          request.signal.throwIfAborted();
+          const info = await stat(file.path);
+          return new Response(Readable.toWeb(createReadStream(file.path, { signal: request.signal })) as ReadableStream<Uint8Array>, { headers: {
+            'Content-Type': file.mimeType, 'Content-Length': String(info.size),
+            'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(file.fileName).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)}`,
+            'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff',
+          } });
+        } catch (error) { return Response.json({ error: error instanceof Error ? error.message : 'Drawing file is not available.' }, { status: 404 }); }
       },
     });
   }

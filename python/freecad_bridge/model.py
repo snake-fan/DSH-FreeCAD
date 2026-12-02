@@ -11,6 +11,7 @@ from pathlib import Path
 from .protocol import RpcError, job_path, positive_number
 from .document import DocumentOperations, validate_native_archive
 from .assembly import AssemblyOperations, open_document
+from .drawing import DrawingOperations
 
 DEFAULT_PARAMETERS = {"width": 40.0, "depth": 30.0, "height": 30.0, "thickness": 4.0, "holeDiameter": 5.0}
 PARAMETER_PROPERTIES = {"width": "Width", "depth": "Depth", "height": "Height", "thickness": "Thickness", "holeDiameter": "HoleDiameter"}
@@ -34,7 +35,7 @@ def bounds(shape):
     return {"min": [float(box.XMin), float(box.YMin), float(box.ZMin)], "max": [float(box.XMax), float(box.YMax), float(box.ZMax)]}
 
 
-class ModelController(AssemblyOperations, DocumentOperations):
+class ModelController(DrawingOperations, AssemblyOperations, DocumentOperations):
     def __init__(self, root):
         import FreeCAD as App
         import FreeCADGui as Gui

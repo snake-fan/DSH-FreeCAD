@@ -114,6 +114,8 @@ export interface ModelInspection {
     bounds: { min: Vector3Tuple; max: Vector3Tuple };
     holeDiameter: number | null;
     cylinderFaces: {
+      objectId?: string;
+      instancePath?: string;
       elementKey: string;
       radius: number;
       center: Vector3Tuple;
@@ -210,6 +212,51 @@ export interface FreeCadModelPublished {
   modelId: string;
   versionId: string;
   title: string;
+}
+
+export type DrawingFormat = 'svg' | 'fcstd';
+export interface DrawingInspection {
+  kind: 'drawing';
+  source: { modelId: string; versionId: string; sha256: string };
+  sourceGeometry: { bounds: { min: Vector3Tuple; max: Vector3Tuple }; volume: number; solidCount: number };
+  page: { objectId: string; width: number; height: number; projection: 'third-angle'; scale: number };
+  views: { objectId: string; name: 'front' | 'top' | 'right'; direction: Vector3Tuple;
+    sourceObjects: { objectId: string; instancePath?: string }[] }[];
+  dimensions: { objectId: string; kind: 'diameter' | 'distance'; axis?: 'x' | 'y' | 'z'; viewId: string;
+    source?: { objectId: string; elementKey?: string; instancePath?: string }; value: number; unit: 'mm';
+    nativeType: string; nativeReferences: { objectId: string; elementKeys: string[] }[] }[];
+  checks: { name: string; passed: boolean; actual?: unknown; expected?: unknown }[];
+}
+export interface DrawingRecord {
+  drawingId: string;
+  sessionId: string;
+  sourceModelId: string;
+  sourceVersionId: string;
+  sourceSha256: string;
+  title: string;
+  createdAt: string;
+  presentationTurn?: number;
+  inspection: DrawingInspection;
+  artifacts: Record<DrawingFormat, { fileName: string; mimeType: string; sha256: string; byteLength: number }>;
+}
+export interface CreateDrawingInput {
+  sessionId: string;
+  versionId: string;
+  title?: string;
+  scale?: number;
+  dimensions?: 'auto' | 'none';
+  presentationTurn?: number;
+  signal?: AbortSignal;
+}
+export interface FreeCadDrawingPublished {
+  schemaVersion: 1;
+  kind: 'drawing';
+  sessionId: string;
+  drawingId: string;
+  sourceModelId: string;
+  sourceVersionId: string;
+  title: string;
+  turn?: number;
 }
 
 export interface EnvironmentStatus {

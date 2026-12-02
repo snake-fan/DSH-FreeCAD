@@ -17,7 +17,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import { HostConnectionService, type PeerScope } from '@deepseek-ai/dsh-client-connection';
 import { installHost, type FreeCadHostService } from '../../packages/dsh-plugin/src/index.js';
 import { createReadHandler } from '../../packages/dsh-plugin/src/rpc.js';
-import type { ModelVersion, PreviewScene } from '../../packages/contracts/src/index.js';
+import type { DrawingRecord, ModelVersion, PreviewScene } from '../../packages/contracts/src/index.js';
 
 const version: ModelVersion = {
   modelId: 'model-one', versionId: 'version-one', sessionId: 'session-one',
@@ -35,6 +35,15 @@ const preview: PreviewScene = {
   schemaVersion: 1, modelId: version.modelId, versionId: version.versionId, units: 'mm',
   bounds: version.inspection.geometry.bounds, meshes: [],
 };
+const drawing: DrawingRecord = {
+  drawingId: 'drawing-one', sessionId: version.sessionId, sourceModelId: version.modelId, sourceVersionId: version.versionId,
+  sourceSha256: 'a'.repeat(64), title: 'Bracket drawing', createdAt: version.createdAt, presentationTurn: 1,
+  inspection: { kind: 'drawing', source: { modelId: version.modelId, versionId: version.versionId, sha256: 'a'.repeat(64) },
+    sourceGeometry: { bounds: version.inspection.geometry.bounds, volume: 8000, solidCount: 1 },
+    page: { objectId: 'Page', width: 297, height: 210, projection: 'third-angle', scale: 1 }, views: [], dimensions: [], checks: [] },
+  artifacts: { svg: { fileName: 'drawing.svg', mimeType: 'image/svg+xml', sha256: 'b'.repeat(64), byteLength: 6 },
+    fcstd: { fileName: 'drawing.FCStd', mimeType: 'application/octet-stream', sha256: 'c'.repeat(64), byteLength: 12 } },
+};
 
 function fakeService(overrides: Partial<FreeCadHostService> = {}): FreeCadHostService {
   return {
@@ -45,6 +54,11 @@ function fakeService(overrides: Partial<FreeCadHostService> = {}): FreeCadHostSe
     editModel: async () => structuredClone(version),
     createAssembly: async () => structuredClone(version),
     editAssembly: async () => structuredClone(version),
+    createDrawing: async () => structuredClone(drawing),
+    listDrawings: async () => [structuredClone(drawing)],
+    getDrawing: async () => structuredClone(drawing),
+    getDrawingFile: async () => ({ path: '/test/drawing.svg', fileName: 'drawing.svg', mimeType: 'image/svg+xml', sha256: 'b'.repeat(64) }),
+    getDrawingChunk: async (_session, _drawing, _format, offset) => ({ data: Buffer.from('<svg/>').toString('base64'), offset, total: 6, eof: true, fileName: 'drawing.svg', mimeType: 'image/svg+xml', sha256: 'b'.repeat(64) }),
     capabilities: async () => ({ importFormats: ['FCStd', 'STEP'], exportFormats: ['FCStd', 'STEP', 'STL'], operations: ['set-property', 'translate', 'cut-cylinder', 'scale-mesh'] }),
     exportModel: async ({ sessionId, versionId, format }) => ({ exportId: 'export-one', sessionId, modelId: 'model-one', versionId, format, fileName: 'model.step', sha256: 'digest', byteLength: 12 }),
     getExportFile: async () => ({ path: '/test/model.step', fileName: 'model.step', mimeType: 'application/octet-stream' }),
@@ -90,7 +104,7 @@ test('real Cordis/native tool pipeline persists a fixed-version preview on succe
   }));
   t.after(() => ctx.fiber.dispose());
   assert.deepEqual(ctx.tools.schemas().map((tool) => tool.name).sort(), [
-    'freecad_cancel_job', 'freecad_change_hole', 'freecad_create_assembly', 'freecad_create_bracket', 'freecad_edit_assembly', 'freecad_edit_model', 'freecad_export_model', 'freecad_files', 'freecad_formats', 'freecad_import_model', 'freecad_inspect', 'freecad_jobs', 'freecad_list_versions', 'freecad_open_editor', 'freecad_status',
+    'freecad_cancel_job', 'freecad_change_hole', 'freecad_create_assembly', 'freecad_create_bracket', 'freecad_create_drawing', 'freecad_edit_assembly', 'freecad_edit_model', 'freecad_export_model', 'freecad_files', 'freecad_formats', 'freecad_import_model', 'freecad_inspect', 'freecad_inspect_drawing', 'freecad_jobs', 'freecad_list_versions', 'freecad_open_editor', 'freecad_status',
   ]);
   const result = await ctx.tools.execute({
     agent, log: { turn: 1, step: 1 }, signal: new AbortController().signal,
@@ -184,7 +198,7 @@ test('exact FreeCAD routes coexist with the real Connection shared API intercept
   assert.notEqual((await shared.fetch(wrongMethod, ctx.connection.browserPeer)).status, 200);
   const invalid = new Request('http://127.0.0.1/api/freecad/status', { method:'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({type:'client-request',rpcId:'bad',method:'freecad/preview',payload:{}}) });
   assert.equal((await shared.fetch(invalid, ctx.connection.browserPeer)).status, 400);
-  assert.equal(ctx.tools.schemas().length, 15, 'host plugin was not unloaded by an interceptor collision');
+  assert.equal(ctx.tools.schemas().length, 17, 'host plugin was not unloaded by an interceptor collision');
 });
 
 
@@ -412,6 +426,65 @@ test('official assembly tools preserve nested constraints, owning turn and exact
   });
   assert.equal(malformed.isError, true); assert.equal(edits, 1, 'the official schema rejects a missing instance before invoking the service');
   assert.equal(session.snapshotEvents().filter(event => event.type === 'tool/result' && event.data.meta).length, 2);
+});
+
+test('drawing tools persist distinct native metadata with source identity and never publish model metadata on failure', async t => {
+  let fail = false;
+  const { ctx, agent, session } = await mount(fakeService({ createDrawing: async input => {
+    assert.equal(input.sessionId, version.sessionId); assert.equal(input.versionId, version.versionId);
+    assert.equal(input.presentationTurn, 1); assert.equal(input.scale, 0.5); assert.equal(input.dimensions, 'auto');
+    assert.ok(input.signal instanceof AbortSignal);
+    if (fail) throw new Error('Native dimensions disagree with the source');
+    return { ...drawing, presentationTurn: input.presentationTurn };
+  } }));
+  t.after(() => ctx.fiber.dispose());
+  const run = async (id: string, name: string, args: unknown) => (await ctx.tools.execute({ agent, log: { turn: 1, step: 1 }, signal: new AbortController().signal,
+    calls: [{ type: 'tool-call', id: ToolCallId(id), name, arguments: JSON.stringify(args) }] })).results[0]!.result;
+  const result = await run('drawing-create', 'freecad_create_drawing', { versionId: version.versionId, scale: 0.5, dimensions: 'auto' });
+  assert.equal(result.isError, false);
+  assert.deepEqual(result.meta, { freecadDrawing: { schemaVersion: 1, kind: 'drawing', sessionId: version.sessionId, drawingId: drawing.drawingId,
+    sourceModelId: version.modelId, sourceVersionId: version.versionId, title: drawing.title, turn: 1 } });
+  assert.ok(!('freecad' in result.meta!));
+  const inspected = await run('drawing-inspect', 'freecad_inspect_drawing', { drawingId: drawing.drawingId });
+  assert.equal(inspected.isError, false); assert.equal(inspected.meta, undefined);
+  if (!inspected.isError) assert.match((inspected.value as unknown as { downloadUrls: { svg: string } }).downloadUrls.svg, /drawing-file\?sessionId=session-one&drawingId=drawing-one&format=svg/);
+  fail = true;
+  const failed = await run('drawing-failed', 'freecad_create_drawing', { versionId: version.versionId, scale: 0.5, dimensions: 'auto' });
+  assert.equal(failed.isError, true); assert.equal(failed.meta, undefined);
+  assert.equal(session.snapshotEvents().filter(event => event.type === 'tool/result' && event.data.meta).length, 1);
+});
+
+test('drawing routes authenticate owner, preserve session identity and restrict immutable artifact formats', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'freecad-host-drawing-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, 'page.svg'), bytes = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>');
+  await writeFile(path, bytes);
+  let reads = 0;
+  const { ctx } = await mount(fakeService({
+    getDrawing: async (sessionId, drawingId) => { if (sessionId !== version.sessionId || drawingId !== drawing.drawingId) throw new Error('Drawing not in this session'); return drawing; },
+    getDrawingFile: async (sessionId, drawingId, format) => {
+      reads++; if (sessionId !== version.sessionId || drawingId !== drawing.drawingId || format !== 'svg') throw new Error('Drawing not in this session');
+      return { path, fileName: '中文图纸.svg', mimeType: 'image/svg+xml', sha256: drawing.artifacts.svg.sha256 };
+    },
+  }));
+  t.after(() => ctx.fiber.dispose());
+  const auth = { isAuthenticated: () => true } as unknown as ConstructorParameters<typeof HostConnectionService>[2];
+  await ctx.plugin({ name: 'test-drawing-connection', apply(owned: Context) { new HostConnectionService(owned, [], auth); } });
+  const shared = ctx.connection.createSharedFetchHandler('/api'), owner = ctx.connection.browserPeer;
+  const guest = { principal: { kind: 'guest' } } as unknown as PeerScope;
+  const request = (sessionId = version.sessionId, format = 'svg') => new Request(`http://127.0.0.1/api/freecad/drawing-file?${new URLSearchParams({ sessionId, drawingId: drawing.drawingId, format })}`);
+  assert.equal((await shared.fetch(request(), guest)).status, 403); assert.equal(reads, 0);
+  const response = await shared.fetch(request(), owner);
+  assert.equal(response.status, 200); assert.deepEqual(Buffer.from(await response.arrayBuffer()), bytes);
+  assert.match(response.headers.get('content-disposition')!, /filename\*=UTF-8''%/);
+  assert.equal((await shared.fetch(request('other'), owner)).status, 404);
+  const before = reads; assert.equal((await shared.fetch(request(version.sessionId, 'pdf'), owner)).status, 404); assert.equal(reads, before);
+  const handler = createReadHandler(fakeService());
+  const payload = { sessionId: version.sessionId, drawingId: drawing.drawingId, format: 'svg', offset: 0 };
+  for (const endpoint of ['freecad/drawings', 'freecad/drawing', 'freecad/drawing-chunk']) assert.equal((await handler(endpoint, payload, new AbortController().signal, guest)).ok, false);
+  assert.equal((await handler('freecad/drawing-chunk', { ...payload, format: '../../model.FCStd' }, new AbortController().signal, owner)).ok, false);
+  assert.equal((await handler('freecad/drawing-chunk', { ...payload, offset: -1 }, new AbortController().signal, owner)).ok, false);
+  assert.equal((await handler('freecad/drawing-chunk', payload, new AbortController().signal, owner)).ok, true);
 });
 
 test('official export GET and bounded RPC downloads reject guest and cross-session access', async (t) => {

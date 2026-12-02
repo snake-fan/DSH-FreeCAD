@@ -18,8 +18,12 @@ import { modelTurnDefinition, type PublishedModel } from './turn-models.js';
 import { validatePreview } from './preview.js';
 import { WorkspaceState } from './workspace.js';
 import { historyModelsForTurn } from './history.js';
+import { DrawingClient } from './drawings.js';
+import { DrawingCard } from './DrawingCard.js';
+import { drawingAddress, parseDrawingAddress, drawingTurnDefinition, historyDrawingsForTurn } from './turn-drawings.js';
 
 const ID = 'dsh-freecad';
+const DRAWING_ID = 'dsh-freecad-drawing';
 export const inject = ['slots', 'connection', 'sessions', 'conversation', 'uiConversation', 'sidebarRightTabs', 'sidebarRight', 'inputTriggers'];
 
 interface SessionApi {
@@ -31,6 +35,7 @@ interface SessionApi {
   formats(): Promise<ModelCapabilities>;
   export(versionId: string, format: string): Promise<void>;
   workspace: WorkspaceState;
+  drawings: DrawingClient;
   insert(reference: ReferenceInsert, span: TokenSpan): boolean;
 }
 interface ClientInjected { cad: SessionApi }
@@ -200,6 +205,25 @@ function ModelSidebar(props: SidebarProps) {
   return <div className="fc-sidebar"><ModelCard expanded cad={props.cad} model={{ versionId: address.versionId, title: 'FreeCAD 模型' }} useInput={props.useInput} inputActions={props.inputActions} /></div>;
 }
 
+function DrawingTail(props: TailProps) {
+  const source = props.turn.data.source('freecadDrawing');
+  const data = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot);
+  const drawings = data?.drawings.filter(drawing => drawing.sessionId === props.cad.id) ?? [];
+  const snapshot = useSyncExternalStore(props.cad.drawings.subscribe, props.cad.drawings.getSnapshot, props.cad.drawings.getSnapshot);
+  const keys = drawings.map(drawing => drawing.drawingId).join('\n');
+  useEffect(() => { props.cad.drawings.markRepresented(keys ? keys.split('\n') : []); }, [props.cad, keys]);
+  const additional = historyDrawingsForTurn(props.turn.turn, drawings, snapshot.records, snapshot.represented);
+  if (!drawings.length && !additional.length) return null;
+  return <div>{[...drawings, ...additional].map(drawing => <DrawingCard key={drawing.drawingId} drawing={drawing} drawings={props.cad.drawings} />)}</div>;
+}
+
+function DrawingSidebar(props: SidebarProps) {
+  const { tab } = props.useTabInfo();
+  const address = parseDrawingAddress(tab.navigation.address);
+  if (!address || address.sessionId !== props.cad.id) return <p role="alert">工程图地址与当前会话不匹配。</p>;
+  return <div className="fc-sidebar"><DrawingCard expanded drawings={props.cad.drawings} drawing={{ drawingId: address.drawingId, title: 'FreeCAD 工程图' }} /></div>;
+}
+
 /** Browser entry, loaded by DSH's module loader with the host's React instance. */
 export function apply(ctx: Context): void {
   // Host and browser have different Connection faces under the same Cordis key.
@@ -217,6 +241,8 @@ export function apply(ctx: Context): void {
     const api: SessionApi = {
       id: sessionId,
       workspace,
+      drawings: new DrawingClient(sessionId, request, drawingId => ctx.sidebarRight.openResource(drawingAddress(sessionId, drawingId)),
+        versionId => ctx.sidebarRight.openResource(modelAddress(sessionId, versionId))),
       async formats() { return await request('freecad/formats', {}) as ModelCapabilities; },
       async export(versionId, format) {
         const result = await request('freecad/export', { sessionId, versionId, format }) as ModelExport;
@@ -260,6 +286,7 @@ export function apply(ctx: Context): void {
     return api;
   };
   ctx.uiConversation.events.register(modelTurnDefinition);
+  ctx.uiConversation.events.register(drawingTurnDefinition);
   ctx.effect(() => ctx.inputTriggers.registerSource({
     trigger: '@',
     name: REFERENCE_SOURCE,
@@ -285,6 +312,10 @@ export function apply(ctx: Context): void {
     name: 'conversation.chat.turnTail', id: ID,
     inject: (sessionId) => ({ cad: sessionApi(String(sessionId)) }),
   }, ModelTail));
+  ctx.slots.inject('conversation.chat.turnTail', () => ctx.slots.register({
+    name: 'conversation.chat.turnTail', id: DRAWING_ID,
+    inject: (sessionId) => ({ cad: sessionApi(String(sessionId)) }),
+  }, DrawingTail));
   ctx.effect(() => ctx.sidebarRightTabs.register({
     id: ID,
     kind: 'freecad',
@@ -297,5 +328,13 @@ export function apply(ctx: Context): void {
     name: 'sidebar.right.pane.tab', key: ID,
     inject: (sessionId) => ({ cad: sessionApi(String(sessionId)) }),
   }, ModelSidebar)));
-  ctx.effect(() => () => { for (const session of sessions.values()) session.workspace.dispose(); sessions.clear(); });
+  ctx.effect(() => ctx.sidebarRightTabs.register({
+    id: DRAWING_ID, kind: 'freecad-drawing', patterns: ['dsh-resource://freecad/drawing/**'],
+    canOpen: address => parseDrawingAddress(address) !== null, title: () => 'FreeCAD 工程图', priority: 'extension',
+  }));
+  ctx.effect(() => ctx.slots.inject('sidebar.right.pane.tab', () => ctx.slots.register({
+    name: 'sidebar.right.pane.tab', key: DRAWING_ID,
+    inject: (sessionId) => ({ cad: sessionApi(String(sessionId)) }),
+  }, DrawingSidebar)));
+  ctx.effect(() => () => { for (const session of sessions.values()) { session.workspace.dispose(); session.drawings.dispose(); } sessions.clear(); });
 }

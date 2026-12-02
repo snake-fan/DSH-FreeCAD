@@ -4,6 +4,7 @@ import type { GeometryReference, PreviewScene } from '../../packages/contracts/s
 import { ModelViewer } from '../../packages/viewer/src/ModelViewer.js';
 import { validatePreview } from '../../packages/client/src/preview.js';
 import { CardAppearance } from './CardAppearance.js';
+import { DrawingAppearance } from './DrawingAppearance.js';
 
 function Harness() {
   const [scene, setScene] = useState<PreviewScene | null>(null);
@@ -32,4 +33,5 @@ function Harness() {
   </main>;
 }
 
-createRoot(document.getElementById('root')!).render(new URLSearchParams(window.location.search).has('card') ? <CardAppearance /> : <Harness />);
+const query = new URLSearchParams(window.location.search);
+createRoot(document.getElementById('root')!).render(query.has('drawing') || query.has('nativeDrawing') ? <DrawingAppearance /> : query.has('card') ? <CardAppearance /> : <Harness />);

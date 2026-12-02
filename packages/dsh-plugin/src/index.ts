@@ -7,8 +7,8 @@ import type {} from '@deepseek-ai/dsh-client-connection';
 import type {} from '@deepseek-ai/dsh-agent';
 import { FreeCadService } from '../../core/src/index.js';
 import type { EditModelInput, ExportModelInput, GeometryReference, ImportModelInput, ModelCapabilities, ModelExport, ModelOperation, ModelVersion,
-  CreateAssemblyInput, EditAssemblyInput, AssemblyPlacement } from '../../contracts/src/index.js';
-import { installReadRoutes, type FreeCadExportService, type FreeCadWorkspaceService } from './rpc.js';
+  CreateAssemblyInput, EditAssemblyInput, AssemblyPlacement, CreateDrawingInput, DrawingRecord } from '../../contracts/src/index.js';
+import { installReadRoutes, drawingDownloadUrl, type FreeCadExportService, type FreeCadWorkspaceService, type FreeCadDrawingService } from './rpc.js';
 import { installWorkspaceContext } from './context.js';
 import { conversationFiles, withConversationFile } from './attachments.js';
 import { exportDownloadUrl } from './rpc.js';
@@ -29,13 +29,14 @@ export const Config: z<Config> = z.object({
 });
 
 /** The seam used by the Cordis integration test; production uses FreeCadService. */
-export interface FreeCadHostService extends FreeCadWorkspaceService, FreeCadExportService {
+export interface FreeCadHostService extends FreeCadWorkspaceService, FreeCadExportService, FreeCadDrawingService {
   createBracket(input: Parameters<FreeCadService['createBracket']>[0]): Promise<ModelVersion>;
   changeHole(input: Parameters<FreeCadService['changeHole']>[0]): Promise<ModelVersion>;
   importModel(input: ImportModelInput): Promise<ModelVersion>;
   editModel(input: EditModelInput): Promise<ModelVersion>;
   createAssembly(input: CreateAssemblyInput): Promise<ModelVersion>;
   editAssembly(input: EditAssemblyInput): Promise<ModelVersion>;
+  createDrawing(input: CreateDrawingInput): Promise<DrawingRecord>;
   exportModel(input: ExportModelInput): Promise<ModelExport>;
   getExportFile(sessionId: string, exportId: string): Promise<{ path: string; fileName: string; mimeType: string }>;
   capabilities(signal?: AbortSignal): Promise<ModelCapabilities>;
@@ -81,6 +82,19 @@ function modelMetadata(_args: unknown, value: JsonValue): JsonValue {
   return { freecad: { schemaVersion: 1, sessionId, modelId, versionId, title,
     ...(typeof turn === 'number' && Number.isSafeInteger(turn) && turn >= 0 ? { turn } : {}),
   } };
+}
+
+function drawingMetadata(_args: unknown, value: JsonValue): JsonValue {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid FreeCAD drawing result');
+  const { sessionId, drawingId, sourceModelId, sourceVersionId, title, presentationTurn } = value;
+  if (![sessionId, drawingId, sourceModelId, sourceVersionId, title].every(part => typeof part === 'string')) throw new Error('Drawing result lacks immutable source identity');
+  return { freecadDrawing: { schemaVersion: 1, kind: 'drawing', sessionId, drawingId, sourceModelId, sourceVersionId, title,
+    ...(typeof presentationTurn === 'number' && Number.isSafeInteger(presentationTurn) && presentationTurn >= 0 ? { turn: presentationTurn } : {}) } };
+}
+
+function drawingResult(record: DrawingRecord): JsonValue {
+  return { ...record, downloadUrls: { svg: drawingDownloadUrl(record.sessionId, record.drawingId, 'svg'),
+    fcstd: drawingDownloadUrl(record.sessionId, record.drawingId, 'fcstd') } } as unknown as JsonValue;
 }
 
 function activeTurn(ctx: Context, exec: ToolRunContext): number | undefined {
@@ -297,6 +311,32 @@ export function installHost(ctx: Context, service: FreeCadHostService): void {
     async execute(args, exec) {
       const exported = await service.exportModel({ sessionId: sessionId(exec), versionId: args.versionId, format: args.format, signal: exec.signal });
       return { ...exported, downloadUrl: exportDownloadUrl(exported.sessionId, exported.exportId) } as unknown as JsonValue;
+    },
+  }));
+
+  ctx.tools.register(defineTool({
+    name: 'freecad_create_drawing',
+    description: 'Create an immutable native TechDraw document and SVG from one exact saved CAD solid model version in this conversation. Produce front/top/right orthographic views and, by default, measured native overall x/y/z dimensions plus visible circular diameters with unambiguous cylindrical source faces. Save/reopen and verify the source identity and actual native dimensions before publishing. Unsupported geometry fails rather than inventing annotations. The source model and its current pointer remain unchanged; drawings keep their fixed version in chat history. Mesh-only and surface-only inputs are unsupported.',
+    parameters: {
+      versionId: { type: 'string', required: true }, title: { type: 'string' },
+      scale: { type: 'number', description: 'Optional exact positive drawing scale; omit to fit the page automatically. Dimensions still show actual millimeters.' },
+      dimensions: { type: 'string', enum: ['auto', 'none'], description: 'auto (default) creates native measured dimensions; none creates the three views without dimensions.' },
+    }, output: { ...jsonOutput, presentationMeta: drawingMetadata },
+    async execute(args, exec) {
+      return drawingResult(await service.createDrawing({ sessionId: sessionId(exec), versionId: args.versionId,
+        title: args.title, scale: args.scale, dimensions: args.dimensions as CreateDrawingInput['dimensions'],
+        presentationTurn: activeTurn(ctx, exec), signal: exec.signal }));
+    },
+  }));
+
+  ctx.tools.register(defineTool({
+    name: 'freecad_inspect_drawing',
+    description: 'Read a saved drawing and its exact source version, native views/dimensions/checks, and SVG/FCStd download links. Omit drawingId to list drawings in this conversation. Drawing creation does not advance the model current pointer; inspect the source version separately before modeling.',
+    parameters: { drawingId: { type: 'string' } }, output: jsonOutput, isConcurrencySafe: () => true,
+    async execute(args, exec) {
+      const id = sessionId(exec);
+      return args.drawingId ? drawingResult(await service.getDrawing(id, args.drawingId))
+        : (await service.listDrawings(id)).map(drawingResult);
     },
   }));
 

@@ -41,13 +41,23 @@ pnpm pack:dev
 
 应产生新的模型卡，旧消息的模型仍为 5 mm 孔。也可切到「面」模式，点选孔的内壁，确认输入框出现引用卡片，再发送修改要求。聊天内与右侧模型应同步高亮该引用。
 
-当前注册十五个工具，装配新增 `freecad_create_assembly`、`freecad_edit_assembly`；文件工具为 `freecad_files`、`freecad_formats`、`freecad_import_model`、`freecad_edit_model`、`freecad_export_model`，原有工具为：`freecad_status`、`freecad_create_bracket`、`freecad_change_hole`、`freecad_inspect`、`freecad_open_editor`、`freecad_list_versions`、`freecad_jobs`、`freecad_cancel_job`。如果 Agent 找不到这些工具，先检查插件是否已启用以及组件是否报错；若有错误，在插件页查看安装或加载详情。
+当前注册十七个工具，工程图新增 `freecad_create_drawing`、`freecad_inspect_drawing`，装配新增 `freecad_create_assembly`、`freecad_edit_assembly`；文件工具为 `freecad_files`、`freecad_formats`、`freecad_import_model`、`freecad_edit_model`、`freecad_export_model`，原有工具为：`freecad_status`、`freecad_create_bracket`、`freecad_change_hole`、`freecad_inspect`、`freecad_open_editor`、`freecad_list_versions`、`freecad_jobs`、`freecad_cancel_job`。如果 Agent 找不到这些工具，先检查插件是否已启用以及组件是否报错；若有错误，在插件页查看安装或加载详情。
 
-dev.5 新增模型附件导入、结构化修改和按版本导出，使用与限制见 [附件导入与导出](model-files.md)。通用任意建模、装配和工程图仍待实现。DSH 的公开引用接口尚不支持按引用身份删除，因此需要取消旧选择时，先在输入框删除引用卡片；Ctrl 减选和空白清空的完整草稿联动仍待完成。
+当前 0.5 支持模型附件导入、结构化修改、按版本导出、原生固定／旋转装配，以及固定布局的工程图，使用与限制见 [附件导入与导出](model-files.md)、[装配](assembly.md) 与 [工程图](drawings.md)。通用任意建模仍待实现。DSH 的公开引用接口尚不支持按引用身份删除，因此需要取消旧选择时，先在输入框删除引用卡片；Ctrl 减选和空白清空的完整草稿联动仍待完成。
 
-## dev.5 人工接手与历史预览试用
+## 工程图试用
 
-安装版本以 Desktop 插件页为准；以下步骤面向 dev.5，请按官方流程安装对应包。dev.5 已移除输入框上方的 FreeCAD 工作记录面板，模型从对话历史查找。此次修改不会自动升级用户 profile。已有后端证据见 [阶段 4 验证](stage4-validation.md)，当前界面行为及验收见 [历史预览说明](history-preview.md)。
+在已有支架的对话中发送：
+
+> 请为原来 5 mm 孔的支架版本生成工程图，包含三视图、外形尺寸和孔径；再为 8 mm 版本生成另一张图纸。保留两张图纸，使用 FreeCAD 工具。
+
+应出现两张独立图纸卡，分别显示固定来源版本；点击「放大图纸」查看右栏，使用缩放和平移查看细节。「查看源模型」应打开对应版本；「导出」可下载 SVG 或原生 FCStd。创建图纸不推进模型当前版本，不替换旧图纸。当前支持 A4 横向第三角主／俯／右视图，复杂排版和其他范围见 [工程图说明](drawings.md)。
+
+以上是新版试用步骤；后台 CAD、隔离 DSH Web 和安装版运行时检查不能代替用户 Desktop 的 Agent 端到端验收。
+
+## 人工接手与历史预览试用
+
+安装版本以 Desktop 插件页为准；以下步骤面向当前 0.5，请按官方流程安装对应包。当前版本已移除输入框上方的 FreeCAD 工作记录面板，模型从对话历史查找。此次修改不会自动升级用户 profile。已有后端证据见 [阶段 4 验证](stage4-validation.md)，当前界面行为及验收见 [历史预览说明](history-preview.md)。
 
 1. 在已有支架模型卡点击「在 FreeCAD 中编辑」。也可发送“请把这个版本交给我在 FreeCAD 中手动编辑”，由 Agent 调用 `freecad_open_editor`。插件打开独立工作副本，历史模型文件保持不变。
 2. 在 FreeCAD 模型树选择 `Parameters`，将 `HoleDiameter` 改为 6 mm，确认模型更新后保存。未保存改动不会进入 DSH。

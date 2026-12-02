@@ -17,7 +17,7 @@ export function useCadStyles() {
   }, []);
 }
 
-type IconName = 'cube' | 'edit' | 'expand' | 'download' | 'chevron' | 'fit' | 'face' | 'edge' | 'cursor' | 'check' | 'alert' | 'close' | 'spinner' | 'info';
+type IconName = 'cube' | 'edit' | 'expand' | 'download' | 'chevron' | 'fit' | 'face' | 'edge' | 'cursor' | 'check' | 'alert' | 'close' | 'spinner' | 'info' | 'drawing' | 'plus' | 'minus';
 const paths: Record<IconName, string> = {
   cube: 'm12 3 8 4.5v9L12 21l-8-4.5v-9L12 3Zm0 9 8-4.5M12 12 4 7.5M12 12v9M8 5.25l8 4.5',
   edit: 'm15 5 4 4M4 20l4-1 12-12a2.8 2.8 0 0 0-4-4L4 15l-1 5h1ZM13 20h8',
@@ -33,6 +33,9 @@ const paths: Record<IconName, string> = {
   close: 'm6 6 12 12M6 18 18 6',
   spinner: 'M20 12a8 8 0 1 1-8-8',
   info: 'M12 11v6m0-10v.1M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z',
+  drawing: 'M4 3h16v18H4zM7 7h10M7 11h6M7 16h4v2H7zM14 16h3m-3 2h3',
+  plus: 'M5 12h14m-7-7v14',
+  minus: 'M5 12h14',
 };
 export function CadIcon({ name, size = 16 }: { name: IconName; size?: number }) {
   return <svg className={name === 'spinner' ? 'fc-icon fc-spin' : 'fc-icon'} width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={paths[name]} /></svg>;
@@ -103,6 +106,12 @@ const styles = `
 .fc-message>.fc-icon{margin-top:1px}.fc-message--error{color:var(--dsw-alias-state-error-primary,#ae5b40)}
 .fc-conflict {display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:9px 14px;border-top:1px solid var(--fc-border);font-size:11px;color:var(--fc-muted);background:var(--fc-soft)}
 .fc-sidebar {height:100%;overflow:auto;padding:12px 16px}.fc-sidebar .fc-card{margin:0;box-shadow:none}
+.fc-drawing-zoom{display:flex;align-items:center;gap:2px;background:var(--fc-soft);border-radius:8px;padding:1px}
+.fc-drawing-zoom output{min-width:43px;text-align:center;font-size:11px;font-variant-numeric:tabular-nums;color:var(--fc-muted)}
+.fc-drawing-viewport{position:relative;overflow:hidden;isolation:isolate;background:color-mix(in srgb,var(--fc-soft) 88%,var(--fc-border));border-block:1px solid var(--fc-border);touch-action:none;cursor:grab;outline:none;min-height:150px}
+.fc-drawing-viewport:active{cursor:grabbing}.fc-drawing-viewport:focus-visible{outline:2px solid var(--fc-accent);outline-offset:-3px}
+.fc-drawing-paper{position:absolute;left:50%;top:50%;background:#fff;color:#111;transform-origin:center;box-shadow:0 3px 14px #15243b24;pointer-events:none;user-select:none}
+.fc-drawing-paper img{display:block;width:100%;height:100%;object-fit:contain;background:#fff;max-width:none}
 @container(max-width:560px){.fc-header{padding:13px 14px 10px;gap:9px}.fc-heading{flex-basis:100%}.fc-actions{width:100%;justify-content:flex-end}.fc-model-icon{width:32px;height:32px;border-radius:9px}.fc-toolbar{padding:9px 12px;gap:6px}.fc-toolbar-label{display:none}.fc-ui .fc-segment{padding:4px 8px}.fc-hints{padding:8px 12px}.fc-gesture{gap:8px}.fc-export{margin-inline:12px}.fc-export-caption{flex-basis:100%}}
 @container(max-width:340px){.fc-ui .fc-button{padding:5px 7px;font-size:11px}.fc-toolbar-end{gap:4px}.fc-unit{display:none}.fc-ui .fc-segment{padding:4px 7px}.fc-segment>.fc-icon{display:none}.fc-hints-secondary{display:none}}
 .fc-spin{animation:fc-spin 1s linear infinite}@keyframes fc-spin{to{transform:rotate(360deg)}}

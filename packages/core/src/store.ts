@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { ModelVersion } from '../../contracts/src/index.js';
+import type { DrawingRecord, ModelVersion } from '../../contracts/src/index.js';
 
 export interface StoredVersion extends Omit<ModelVersion, 'isCurrent'> {
   modelPath: string;
@@ -10,6 +10,12 @@ export interface StoredVersion extends Omit<ModelVersion, 'isCurrent'> {
   modelSha256: string;
   /** Outcome at publication time; isCurrent is always computed from the pointer. */
   publication?: 'current' | 'branch' | 'conflict';
+}
+
+export interface StoredDrawing extends DrawingRecord {
+  fcstdPath: string;
+  svgPath: string;
+  inspectionPath: string;
 }
 
 export interface JobRecord {
@@ -25,6 +31,7 @@ export interface JobRecord {
   phase?: string;
   attempt: number;
   versionId?: string;
+  drawingId?: string;
 }
 
 export interface EditorRecord {
@@ -119,7 +126,7 @@ export class VersionStore {
     const columns = new Set((this.db.prepare('PRAGMA table_info(jobs)').all() as { name: string }[]).map(row => row.name));
     const additions = {
       updated_at: "TEXT NOT NULL DEFAULT ''", model_id: 'TEXT', base_version_id: 'TEXT', operation: 'TEXT',
-      phase: 'TEXT', attempt: 'INTEGER NOT NULL DEFAULT 1', version_id: 'TEXT',
+      phase: 'TEXT', attempt: 'INTEGER NOT NULL DEFAULT 1', version_id: 'TEXT', drawing_id: 'TEXT',
     };
     for (const [column, definition] of Object.entries(additions)) {
       if (!columns.has(column)) this.db.exec(`ALTER TABLE jobs ADD COLUMN ${column} ${definition}`);
@@ -142,6 +149,10 @@ export class VersionStore {
       CREATE INDEX IF NOT EXISTS model_events_session_sequence ON model_events(session_id, sequence);
       CREATE INDEX IF NOT EXISTS jobs_session ON jobs(session_id);
       CREATE INDEX IF NOT EXISTS editors_session ON editors(session_id);
+      CREATE TABLE IF NOT EXISTS drawings (
+        id TEXT PRIMARY KEY, session_id TEXT NOT NULL, source_version_id TEXT NOT NULL REFERENCES versions(id), payload TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS drawings_session ON drawings(session_id);
     `);
   }
 
@@ -198,7 +209,7 @@ export class VersionStore {
       jobId: String(row.id), sessionId: String(row.session_id), state: row.state as JobRecord['state'],
       createdAt: String(row.created_at), updatedAt: String(row.updated_at), attempt: Number(row.attempt),
     };
-    const fields = { error: 'error', modelId: 'model_id', baseVersionId: 'base_version_id', operation: 'operation', phase: 'phase', versionId: 'version_id' } as const;
+    const fields = { error: 'error', modelId: 'model_id', baseVersionId: 'base_version_id', operation: 'operation', phase: 'phase', versionId: 'version_id', drawingId: 'drawing_id' } as const;
     for (const [field, column] of Object.entries(fields)) {
       if (row[column] !== null && row[column] !== undefined) (result as unknown as Record<string, unknown>)[field] = String(row[column]);
     }
@@ -213,6 +224,44 @@ export class VersionStore {
     const row = this.db.prepare('SELECT current_version_id FROM models WHERE id=? AND session_id=?')
       .get(modelId, sessionId) as { current_version_id: string | null } | undefined;
     return row?.current_version_id ?? null;
+  }
+
+  getDrawing(sessionId: string, drawingId: string): StoredDrawing {
+    const row = this.db.prepare('SELECT payload FROM drawings WHERE id=? AND session_id=?').get(drawingId, sessionId) as { payload: string } | undefined;
+    if (!row) throw new Error('Drawing not found in this session');
+    return JSON.parse(row.payload) as StoredDrawing;
+  }
+
+  listDrawings(sessionId: string): DrawingRecord[] {
+    return this.db.prepare('SELECT payload FROM drawings WHERE session_id=? ORDER BY rowid').all(sessionId)
+      .map(row => this.publicDrawing(JSON.parse(String(row.payload)) as StoredDrawing));
+  }
+
+  publicDrawing(drawing: StoredDrawing): DrawingRecord {
+    const { fcstdPath: _fcstd, svgPath: _svg, inspectionPath: _inspection, ...record } = drawing;
+    return record;
+  }
+
+  publishDrawing(drawing: StoredDrawing, jobId: string, recovery = false): DrawingRecord {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const source = this.get(drawing.sessionId, drawing.sourceVersionId);
+      if (source.modelId !== drawing.sourceModelId || source.modelSha256 !== drawing.sourceSha256) throw new Error('Drawing source identity or checksum differs from its immutable version');
+      const job = this.getJob(drawing.sessionId, jobId);
+      if (job.operation !== 'create-drawing' || job.modelId !== source.modelId || job.baseVersionId !== source.versionId) throw new Error('Drawing job belongs to another source');
+      const existing = this.db.prepare('SELECT payload FROM drawings WHERE id=?').get(drawing.drawingId) as { payload: string } | undefined;
+      if (existing) {
+        if (existing.payload !== JSON.stringify(drawing) || job.state !== 'completed' || job.drawingId !== drawing.drawingId) throw new Error('Drawing identity was already published with another result');
+        this.db.exec('COMMIT'); return this.publicDrawing(drawing);
+      }
+      if (job.state !== 'running' && !(recovery && job.state === 'interrupted' && job.phase === 'publishing')) throw new Error('Cannot publish a finished drawing job');
+      this.db.prepare('INSERT INTO drawings (id,session_id,source_version_id,payload) VALUES (?,?,?,?)')
+        .run(drawing.drawingId, drawing.sessionId, drawing.sourceVersionId, JSON.stringify(drawing));
+      this.db.prepare("UPDATE jobs SET state='completed',phase='completed',error=NULL,drawing_id=?,updated_at=? WHERE id=?")
+        .run(drawing.drawingId, new Date().toISOString(), jobId);
+      this.db.exec('COMMIT');
+      return this.publicDrawing(drawing);
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
   private assertModelSession(sessionId: string, modelId: string, allowMissing = false): void {

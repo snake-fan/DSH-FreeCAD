@@ -188,7 +188,7 @@ try {
   result.returnedCards = await page.getByRole('button', { name: '放大预览', exact: true }).count();
   assert.equal(result.returnedCards, 3, 'returning to the conversation must not lose or duplicate manual history cards');
   result.fixtureResult = JSON.parse(await readFile(fixtureResult, 'utf8'));
-  assert.equal(result.fixtureResult.toolSchemas.length, 15);
+  assert.equal(result.fixtureResult.toolSchemas.length, 17);
   assert.deepEqual(errors, []);
   result.passed = true;
 
