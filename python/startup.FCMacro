@@ -11,4 +11,16 @@ if bridge_root not in sys.path:
 
 from freecad_bridge.app import start
 
-start()
+bridge_state = start()
+
+if os.environ.get("DSH_FREECAD_MODE") != "manual":
+    # FreeCAD's --hidden mode exits as soon as command-line macros finish.
+    # Keep this task macro alive in a nested Qt event loop: all CAD requests
+    # still execute on the main Qt thread and shutdown quits both loops.
+    from PySide import QtCore
+
+    worker_loop = QtCore.QEventLoop()
+    bridge_state["worker_loop"] = worker_loop
+    QtCore.QCoreApplication.instance().aboutToQuit.connect(worker_loop.quit)
+    execute_loop = getattr(worker_loop, "exec", None) or worker_loop.exec_
+    execute_loop()

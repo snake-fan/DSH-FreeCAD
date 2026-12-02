@@ -10,6 +10,61 @@ export interface BracketParameters {
 }
 
 export type Vector3Tuple = [number, number, number];
+/** FreeCAD placement: millimeters and a unit quaternion in x/y/z/w order. */
+export interface AssemblyPlacement {
+  position: Vector3Tuple;
+  rotation: [number, number, number, number];
+}
+export interface AssemblyEndpoint {
+  instanceId: string;
+  /** Omitted means the instance origin; otherwise an exact source FaceN/EdgeN. */
+  elementKey?: string;
+}
+export interface AssemblyJoint {
+  jointId: string;
+  type: 'fixed' | 'revolute';
+  endpointA: AssemblyEndpoint;
+  endpointB: AssemblyEndpoint;
+  offsetA?: AssemblyPlacement;
+  offsetB?: AssemblyPlacement;
+}
+export interface AssemblyInstance {
+  instanceId: string;
+  instancePath: string;
+  objectId: string;
+  linkObjectId: string;
+  sourceModelId: string;
+  sourceVersionId: string;
+  sourceSha256: string;
+  placement: AssemblyPlacement;
+}
+export interface AssemblyInspection {
+  objectId: string;
+  selfContained: boolean;
+  groundedInstanceId: string;
+  solver: { status: string; code: number; engine: string; remainingDoF?: number };
+  instances: AssemblyInstance[];
+  joints: (AssemblyJoint & { residual: { position: number; axis: number; rotation?: number; passed: boolean } })[];
+}
+export interface CreateAssemblyInput {
+  sessionId: string;
+  title?: string;
+  parts: { versionId: string; objectId: string; instanceId?: string; label?: string; placement?: AssemblyPlacement }[];
+  groundedInstanceId?: string;
+  joints: AssemblyJoint[];
+  presentationTurn?: number;
+  signal?: AbortSignal;
+}
+export interface EditAssemblyInput {
+  sessionId: string;
+  versionId: string;
+  jointId: string;
+  offsetB: AssemblyPlacement;
+  /** Exact version-bound instance selection, required for assembly modifications. */
+  selection: GeometryReference;
+  presentationTurn?: number;
+  signal?: AbortSignal;
+}
 export interface GeometryReference {
   modelId: string;
   versionId: string;
@@ -29,6 +84,8 @@ export interface PreviewMesh {
   faces: { elementKey: string; start: number; count: number }[];
   edges: { elementKey: string; points: Vector3Tuple[] }[];
   color?: string;
+  /** Imported meshes have no CAD face/edge identity; select the whole object. */
+  geometryKind?: 'shape' | 'mesh';
 }
 
 export interface PreviewScene {
@@ -41,16 +98,21 @@ export interface PreviewScene {
 }
 
 export interface ModelInspection {
+  kind?: 'bracket' | 'document' | 'assembly';
   documentName: string;
   label: string;
   objectId: string;
-  parameters: BracketParameters;
+  parameters: BracketParameters | null;
+  objects?: ModelObjectInspection[];
+  assembly?: AssemblyInspection;
+  editableProperties?: { objectId: string; name: string; value: number; unit?: string }[];
+  capabilities?: { operations: string[]; exportFormats: string[]; importFormats?: string[] };
   geometry: {
     valid: boolean;
     solidCount: number;
     volume: number;
     bounds: { min: Vector3Tuple; max: Vector3Tuple };
-    holeDiameter: number;
+    holeDiameter: number | null;
     cylinderFaces: {
       elementKey: string;
       radius: number;
@@ -61,6 +123,68 @@ export interface ModelInspection {
   checks: { name: string; passed: boolean; actual?: unknown; expected?: unknown }[];
 }
 
+export interface ModelObjectInspection {
+  objectId: string;
+  instancePath?: string;
+  label: string;
+  kind: 'shape' | 'mesh';
+  dependencies?: string[];
+  editableProperties?: { name: string; value: number; unit?: string }[];
+  bounds?: { min: Vector3Tuple; max: Vector3Tuple };
+  volume?: number;
+  solidCount?: number;
+  facetCount?: number;
+}
+
+export interface ModelCapabilities {
+  importFormats: string[];
+  exportFormats: string[];
+  operations: string[];
+}
+
+export type ModelOperation =
+  | { kind: 'set-property'; objectId: string; property: string; value: number }
+  | { kind: 'translate'; objectId: string; vector: Vector3Tuple }
+  | { kind: 'cut-cylinder'; objectId: string; diameter: number; depth: number; position: Vector3Tuple; direction: Vector3Tuple }
+  | { kind: 'scale-mesh'; objectId: string; factor: number };
+
+export interface ImportModelInput {
+  sessionId: string;
+  /** Host resolves an authorized attachment/path; the core snapshots these bytes. */
+  path: string;
+  fileName?: string;
+  title?: string;
+  presentationTurn?: number;
+  signal?: AbortSignal;
+}
+
+export interface EditModelInput {
+  sessionId: string;
+  versionId: string;
+  operation: ModelOperation;
+  selection?: GeometryReference;
+  presentationTurn?: number;
+  signal?: AbortSignal;
+}
+
+export interface ExportModelInput {
+  sessionId: string;
+  versionId: string;
+  format: string;
+  signal?: AbortSignal;
+}
+
+export interface ModelExport {
+  exportId: string;
+  sessionId: string;
+  modelId: string;
+  versionId: string;
+  format: string;
+  fileName: string;
+  sha256: string;
+  byteLength: number;
+}
+
 export interface ModelVersion {
   modelId: string;
   versionId: string;
@@ -68,7 +192,13 @@ export interface ModelVersion {
   parentVersionId: string | null;
   title: string;
   createdAt: string;
+  /** Stable conversation turn owning this result and subsequent manual saves. */
+  presentationTurn?: number;
   source: 'agent' | 'manual' | 'import';
+  importedFrom?: { sourceId: string; fileName: string; format: string; sha256: string; byteLength: number };
+  /** Outcome at publication time; isCurrent is resolved against the current pointer. */
+  publication?: 'current' | 'branch' | 'conflict';
+  conflictResolved?: boolean;
   isCurrent: boolean;
   inspection: ModelInspection;
 }
@@ -90,17 +220,20 @@ export interface EnvironmentStatus {
   protocolVersion: number;
   activeJobs: number;
   message: string;
+  recoveryWarnings?: string[];
 }
 
 export interface CreateBracketInput extends Partial<BracketParameters> {
   sessionId: string;
   title?: string;
+  presentationTurn?: number;
   signal?: AbortSignal;
 }
 export interface ChangeHoleInput {
   sessionId: string;
   versionId: string;
   diameter: number;
+  presentationTurn?: number;
   selection?: GeometryReference;
   signal?: AbortSignal;
 }

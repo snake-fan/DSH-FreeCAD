@@ -11,7 +11,7 @@ export function parseReference(value: string): GeometryReference | null {
     const ref = data as Record<string, unknown>;
     if (!['modelId', 'versionId', 'objectId', 'elementKey'].every((key) => typeof ref[key] === 'string' && ref[key].length > 0)) return null;
     if (!['object', 'face', 'edge'].includes(String(ref.elementType))) return null;
-    if (ref.instancePath !== undefined && typeof ref.instancePath !== 'string') return null;
+    if (ref.instancePath !== undefined && (typeof ref.instancePath !== 'string' || !ref.instancePath.trim())) return null;
     return {
       modelId: ref.modelId as string,
       versionId: ref.versionId as string,

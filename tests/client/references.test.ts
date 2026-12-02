@@ -41,3 +41,19 @@ test('preview rejects mismatched versions and corrupt triangle indices', () => {
   assert.throws(() => validatePreview(scene, 'other'), /版本/);
   assert.throws(() => validatePreview({ ...scene, meshes: [{ ...scene.meshes[0], indices: [0, 1, 9] }] }, 'v'), /越界/);
 });
+
+test('preview and native references preserve distinct assembly occurrences and reject ambiguous identities', () => {
+  const mesh = { objectId: 'Body', label: 'Repeated part', positions: [0, 0, 0, 1, 0, 0, 0, 1, 0], indices: [0, 1, 2], faces: [{ elementKey: 'Face1', start: 0, count: 1 }], edges: [] };
+  const scene: PreviewScene = { schemaVersion: 1, modelId: 'm', versionId: 'v', units: 'mm', bounds: { min: [0, 0, 0], max: [1, 1, 1] }, meshes: [{ ...mesh, instancePath: 'Assembly/Left' }, { ...mesh, instancePath: 'Assembly/Right' }] };
+  assert.equal(validatePreview(scene, 'v'), scene);
+  const left = { ...reference, instancePath: 'Assembly/Left' };
+  const right = { ...reference, instancePath: 'Assembly/Right' };
+  assert.deepEqual(parseReference(serializeReference(right)), right);
+  assert.deepEqual(selectionDiff([left], [left, right]), { remove: [], add: [right] });
+  for (const instancePath of ['', ' ', 4, null]) {
+    assert.equal(parseReference(JSON.stringify({ ...reference, instancePath })), null);
+    assert.throws(() => validatePreview({ ...scene, meshes: [{ ...mesh, instancePath }] }, 'v'), /实例身份/);
+  }
+  assert.throws(() => validatePreview({ ...scene, meshes: [scene.meshes[0], scene.meshes[0]] }, 'v'), /重复/);
+  assert.throws(() => validatePreview({ ...scene, meshes: [mesh, mesh] }, 'v'), /重复/);
+});

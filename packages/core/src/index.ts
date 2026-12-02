@@ -1,26 +1,61 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { copyFile, mkdir, readFile, rename, rm } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { mkdir, readFile, readdir, rename, rm, realpath, stat, open } from 'node:fs/promises';
+import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { BracketParameters, ChangeHoleInput, CreateBracketInput, EnvironmentStatus, ModelInspection,
-  ModelVersion, PreviewScene } from '../../contracts/src/index.js';
-import { findFreeCad, launchBridge, type Bridge, type LaunchOptions } from './bridge.js';
-import { VersionStore, type StoredVersion } from './store.js';
+  ModelVersion, PreviewScene, ImportModelInput, EditModelInput, ExportModelInput, ModelExport, ModelCapabilities, ModelOperation,
+  CreateAssemblyInput, EditAssemblyInput, AssemblyInstance, AssemblyJoint } from '../../contracts/src/index.js';
+import { findFreeCad, launchBridge, BridgeRpcError, type Bridge, type LaunchOptions } from './bridge.js';
+import { VersionStore, type StoredVersion, type EditorRecord, type JobRecord, type ModelEvent } from './store.js';
 import { installFreeCad } from './install.js';
 import { durableWrite, syncDirectory } from './files.js';
+import { assemblyDefinition, assemblyId, assemblyPlacement, assertAssembly, assertAssemblyResult, assertGeometryReference } from './assembly.js';
 
 export { VersionStore } from './store.js';
+export type { EditorRecord, JobRecord, ModelEvent } from './store.js';
 export { launchBridge, findFreeCad } from './bridge.js';
+export { assertAssembly, assertAssemblyResult } from './assembly.js';
 
 export interface ServiceOptions {
   dataDir: string;
   executable?: string;
   bridgeDir?: string;
-  /** Injection point for protocol tests, never enabled by the DSH plugin config. */
+  /** Injection points for tests, never exposed by the plugin config. */
   launch?: (options: LaunchOptions) => Promise<Bridge>;
+  manualPollMs?: number;
 }
-
 const defaults: BracketParameters = { width: 40, depth: 30, height: 30, thickness: 4, holeDiameter: 5 };
+const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
+const message = (error: unknown) => error instanceof Error ? error.message : String(error);
+const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const formats: Record<string, string> = { fcstd: 'fcstd', step: 'step', stp: 'step', iges: 'iges', igs: 'iges', brep: 'brep', brp: 'brep', stl: 'stl', obj: 'obj', '3mf': '3mf' };
+const extensions: Record<string, string> = { fcstd: 'FCStd', step: 'step', iges: 'iges', brep: 'brep', stl: 'stl', obj: 'obj', '3mf': '3mf' };
+const mimeTypes: Record<string, string> = { step: 'model/step', stl: 'model/stl', obj: 'model/obj', '3mf': 'model/3mf' };
+const maxImportBytes = 128 * 1024 * 1024;
+export function modelFormat(value: string): string {
+  const key = String(value).toLowerCase().replace(/^\./, '');
+  if (!Object.hasOwn(formats, key)) throw new Error('Unsupported model format. Use FCStd, STEP, IGES, BREP, STL, OBJ or 3MF.');
+  return formats[key];
+}
+interface TaskInput {
+  sessionId: string; modelId: string; title: string; parameters?: BracketParameters;
+  operation?: ModelOperation;
+  importedFrom?: ModelVersion['importedFrom'];
+  importBytes?: Buffer;
+  assembly?: { parts: (Omit<AssemblyInstance, 'linkObjectId'> & { bytes: Buffer; label?: string })[]; groundedInstanceId: string; joints: AssemblyJoint[] };
+  assemblyEdit?: Pick<EditAssemblyInput, 'jointId' | 'offsetB' | 'selection'>;
+  presentationTurn?: number;
+  parent: StoredVersion | null; signal?: AbortSignal;
+}
+interface Publication {
+  schemaVersion: 1; version: StoredVersion; expectedCurrent: string | null; advance: boolean;
+  previewSha256: string; inspectionSha256: string;
+  context: { jobId: string; eventKind: 'agent' | 'manual' | 'import'; editId?: string; saveId?: string };
+}
+interface SavedSnapshot { schemaVersion: 1; saveId: string; createdAt: string; modelSha256: string }
+class PublicationDeferredError extends Error {
+  constructor(cause: unknown) { super(`Validated result is saved and will be recovered after restarting DSH: ${message(cause)}`, { cause }); }
+}
 
 export function validateParameters(input: Partial<BracketParameters>): BracketParameters {
   const value = { ...defaults, ...input };
@@ -40,22 +75,42 @@ export class FreeCadService {
   private readonly bridgeDir: string;
   private readonly active = new Map<string, AbortController>();
   private readonly modelLocks = new Set<string>();
-  private readonly pending = new Set<Promise<ModelVersion>>();
+  private readonly editorLocks = new Set<string>();
+  private readonly deferredSaves = new Set<string>();
+  private readonly deferredEditors = new Set<string>();
+  private readonly pending = new Set<Promise<unknown>>();
+  private readonly ready: Promise<void>;
+  private pollTimer?: NodeJS.Timeout;
+  private scanning?: Promise<void>;
   private disposed = false;
-  private installation: Promise<string> | undefined;
+  private installation?: Promise<string>;
+  private readonly installationController = new AbortController();
+  private recoveryWarnings: string[] = [];
+  private verifiedExports = new Map<string, { path: string; fileName: string; mimeType: string; size: number; mtimeMs: number; ctimeMs: number }>();
 
   constructor(private readonly options: ServiceOptions) {
     this.dataDir = resolve(options.dataDir);
     this.store = new VersionStore(this.dataDir);
-    // Bundled host lives in dist/, development source lives in packages/core/src/.
     const ownDir = dirname(fileURLToPath(import.meta.url));
     this.bridgeDir = resolve(options.bridgeDir ?? join(ownDir, ownDir.endsWith(`${process.platform === 'win32' ? '\\' : '/'}dist`) ? '../python' : '../../../python'));
+    this.ready = this.recoverPublications().catch(error => {
+      // Startup may precede the first RPC caller. Retain a diagnosable warning
+      // instead of letting a filesystem recovery error become an unhandled rejection.
+      this.recoveryWarnings.push(`Publication recovery could not start: ${message(error)}`);
+    });
+    if (options.manualPollMs !== 0) {
+      this.pollTimer = setInterval(() => {
+        void this.syncEditors().catch(error => { this.recoveryWarnings = [message(error)]; });
+      }, options.manualPollMs ?? 1500);
+      this.pollTimer.unref();
+    }
   }
 
   async status(): Promise<EnvironmentStatus> {
+    await this.ready;
     const executable = await this.findExecutable();
     return { available: Boolean(executable), executable, platform: process.platform, architecture: process.arch,
-      protocolVersion: 1, activeJobs: this.active.size,
+      protocolVersion: 1, activeJobs: this.active.size, recoveryWarnings: [...this.recoveryWarnings],
       message: executable ? 'FreeCAD executable found; version and bridge are checked when a task starts.'
         : 'FreeCAD not found. The first modeling task will prepare the pinned managed release; you can also configure an existing executable.' };
   }
@@ -69,77 +124,519 @@ export class FreeCadService {
     } catch { return null; }
   }
 
+  private async executable(signal?: AbortSignal): Promise<string> {
+    const found = await this.findExecutable();
+    if (found) return found;
+    if (this.options.launch) return 'test-freecad';
+    // Installation is shared: cancelling one task must not cancel another task's preparation.
+    this.installation ??= installFreeCad(this.dataDir, { signal: this.installationController.signal }).finally(() => { this.installation = undefined; });
+    if (!signal) return this.installation;
+    signal.throwIfAborted();
+    return new Promise<string>((resolve, reject) => {
+      const cancel = () => reject(signal.reason);
+      signal.addEventListener('abort', cancel, { once: true });
+      this.installation!.then(resolve, reject).finally(() => signal.removeEventListener('abort', cancel));
+    });
+  }
+
   async createBracket(input: CreateBracketInput): Promise<ModelVersion> {
-    this.assertSession(input.sessionId);
+    await this.admit(input.sessionId);
+    this.assertTurn(input.presentationTurn);
     const parameters = validateParameters(Object.fromEntries(Object.keys(defaults)
       .filter(key => input[key as keyof BracketParameters] !== undefined)
       .map(key => [key, input[key as keyof BracketParameters]])));
-    const modelId = randomUUID();
-    return this.run({ sessionId: input.sessionId, modelId, title: input.title ?? '参数化安装支架',
-      parameters, parent: null, signal: input.signal });
+    return this.run({ sessionId: input.sessionId, modelId: randomUUID(), title: input.title ?? '参数化安装支架',
+      parameters, parent: null, signal: input.signal, presentationTurn: input.presentationTurn });
   }
 
   async changeHole(input: ChangeHoleInput): Promise<ModelVersion> {
-    this.assertSession(input.sessionId);
+    await this.admit(input.sessionId);
+    this.assertTurn(input.presentationTurn);
     const parent = this.store.get(input.sessionId, input.versionId);
+    if (!parent.inspection.parameters || parent.inspection.kind === 'document') throw new Error('This is not a parameterized bracket. Inspect the model and use freecad_edit_model with an applicable operation.');
     if (input.selection) {
       const ref = input.selection;
-      if (ref.modelId !== parent.modelId || ref.versionId !== parent.versionId || ref.objectId !== parent.inspection.objectId) {
-        throw new Error('Selection does not belong to the requested model version');
-      }
+      if (ref.modelId !== parent.modelId || ref.versionId !== parent.versionId || ref.objectId !== parent.inspection.objectId) throw new Error('Selection does not belong to the requested model version');
       if (ref.instancePath) throw new Error('Assembly instance editing is not available in this prototype');
-      if (ref.elementType !== 'face' || !parent.inspection.geometry.cylinderFaces.some(face => face.elementKey === ref.elementKey)) {
-        throw new Error('Select the cylindrical inner face of the mounting hole to change its diameter');
-      }
+      if (ref.elementType !== 'face' || !parent.inspection.geometry.cylinderFaces.some(face => face.elementKey === ref.elementKey)) throw new Error('Select the cylindrical inner face of the mounting hole to change its diameter');
     }
-    const parameters = validateParameters({ ...parent.inspection.parameters, holeDiameter: input.diameter });
     return this.run({ sessionId: input.sessionId, modelId: parent.modelId, title: parent.title,
-      parameters, parent, signal: input.signal });
+      parameters: validateParameters({ ...parent.inspection.parameters, holeDiameter: input.diameter }), parent, signal: input.signal,
+      presentationTurn: input.presentationTurn });
+  }
+
+  async capabilities(upstream?: AbortSignal): Promise<ModelCapabilities> {
+    if (this.disposed) throw new Error('FreeCAD service has been disposed');
+    return this.track((async () => {
+      const id = randomUUID();
+      const controller = new AbortController();
+      const signal = upstream ? AbortSignal.any([controller.signal, upstream]) : controller.signal;
+      signal.throwIfAborted();
+      this.active.set(id, controller);
+      let bridge: Bridge | undefined;
+      try {
+        bridge = await (this.options.launch ?? launchBridge)({ executable: await this.executable(signal),
+          bridgeDir: this.bridgeDir, jobDir: join(this.dataDir, 'probes', id), signal });
+        return await bridge.call<ModelCapabilities>('capabilities');
+      } finally { await bridge?.close().catch(() => undefined); this.active.delete(id); }
+    })());
+  }
+
+  async importModel(input: ImportModelInput): Promise<ModelVersion> {
+    await this.admit(input.sessionId);
+    this.assertTurn(input.presentationTurn);
+    return this.track(this.prepareImport(input));
+  }
+
+  private async prepareImport(input: ImportModelInput): Promise<ModelVersion> {
+    input.signal?.throwIfAborted();
+    const fileName = basename(input.fileName ?? input.path);
+    const format = modelFormat(extname(fileName));
+    const info = await stat(input.path);
+    if (!info.isFile() || info.size === 0 || info.size > maxImportBytes) throw new Error('Model attachment must be a nonempty file no larger than 128 MiB');
+    const bytes = await readFile(input.path, { signal: input.signal });
+    if (bytes.length === 0 || bytes.length > maxImportBytes) throw new Error('Model attachment exceeds the 128 MiB limit');
+    input.signal?.throwIfAborted();
+    const sourceId = randomUUID();
+    const importedFrom = { sourceId, fileName, format, sha256: digest(bytes), byteLength: bytes.length };
+    // Freeze the original attachment before CAD touches it. Later edits never reopen the external path.
+    const archive = join(this.dataDir, 'imports', sourceId);
+    await mkdir(archive, { recursive: true });
+    await durableWrite(join(archive, `source.${extensions[format]}`), bytes);
+    await durableWrite(join(archive, 'manifest.json'), JSON.stringify({ ...importedFrom, sessionId: input.sessionId }));
+    await syncDirectory(archive);
+    return this.run({ sessionId: input.sessionId, modelId: randomUUID(), title: input.title ?? basename(fileName, extname(fileName)),
+      parent: null, importedFrom, importBytes: bytes, presentationTurn: input.presentationTurn, signal: input.signal });
+  }
+
+  async editModel(input: EditModelInput): Promise<ModelVersion> {
+    await this.admit(input.sessionId);
+    this.assertTurn(input.presentationTurn);
+    validateOperation(input.operation);
+    const parent = this.store.get(input.sessionId, input.versionId);
+    if (parent.inspection.kind === 'assembly') throw new Error('Use editAssembly with an exact instance selection; direct geometry edits would bypass native assembly constraints');
+    if (input.selection) {
+      const ref = input.selection;
+      const parameterSource = input.operation.kind === 'set-property'
+        && parent.inspection.objects?.some(object => object.objectId === ref.objectId && object.dependencies?.includes(input.operation.objectId))
+        && parent.inspection.editableProperties?.some(property => property.objectId === input.operation.objectId && property.name === (input.operation as { property: string }).property);
+      if (ref.modelId !== parent.modelId || ref.versionId !== parent.versionId || (ref.objectId !== input.operation.objectId && !parameterSource) || ref.instancePath) {
+        throw new Error('Selection must identify the target object in the exact source version');
+      }
+      const preview = await this.getPreview(input.sessionId, parent.versionId);
+      const mesh = preview.meshes.find(mesh => mesh.objectId === ref.objectId);
+      if (!mesh || (ref.elementType === 'face' && !mesh.faces.some(face => face.elementKey === ref.elementKey))
+        || (ref.elementType === 'edge' && !mesh.edges.some(edge => edge.elementKey === ref.elementKey))
+        || (ref.elementType === 'object' && ref.elementKey !== ref.objectId)
+        || !['object', 'face', 'edge'].includes(ref.elementType)) throw new Error('Selection element does not exist in the source version');
+    }
+    return this.run({ sessionId: input.sessionId, modelId: parent.modelId, title: parent.title,
+      parent, operation: input.operation, presentationTurn: input.presentationTurn, signal: input.signal });
+  }
+
+  async createAssembly(input: CreateAssemblyInput): Promise<ModelVersion> {
+    await this.admit(input.sessionId);
+    this.assertTurn(input.presentationTurn);
+    const definition = assemblyDefinition(input);
+    return this.track(this.prepareAssembly(input, definition));
+  }
+
+  private async prepareAssembly(input: CreateAssemblyInput, definition: ReturnType<typeof assemblyDefinition>): Promise<ModelVersion> {
+    const sources = new Map<string, { version: StoredVersion; bytes: Buffer; preview: PreviewScene }>();
+    let total = 0;
+    // Resolve every version through the owning session before any CAD execution.
+    for (const part of definition.parts) {
+      this.assertSession(input.sessionId);
+      input.signal?.throwIfAborted();
+      if (sources.has(part.versionId)) continue;
+      const version = this.store.get(input.sessionId, part.versionId);
+      if (version.inspection.kind === 'assembly') throw new Error('Nested assemblies are not yet supported; choose a source part version');
+      const bytes = await this.sourceBytes(version);
+      total += bytes.length;
+      if (total > 256 * 1024 * 1024) throw new Error('Assembly source snapshots exceed 256 MiB');
+      sources.set(part.versionId, { version, bytes, preview: await this.getPreview(input.sessionId, part.versionId) });
+    }
+    const parts = definition.parts.map(part => {
+      const source = sources.get(part.versionId)!;
+      const mesh = source.preview.meshes.find(mesh => mesh.objectId === part.objectId && !mesh.instancePath);
+      if (!mesh || mesh.geometryKind === 'mesh') throw new Error('Assembly source object must be an exact CAD shape in its saved version');
+      for (const joint of definition.joints) for (const endpoint of [joint.endpointA, joint.endpointB]) {
+        if (endpoint.instanceId !== part.instanceId || !endpoint.elementKey) continue;
+        const exists = endpoint.elementKey.startsWith('Face') ? mesh.faces.some(face => face.elementKey === endpoint.elementKey)
+          : mesh.edges.some(edge => edge.elementKey === endpoint.elementKey);
+        if (!exists) throw new Error('Joint endpoint element does not exist in its exact source object');
+      }
+      return { instanceId: part.instanceId, instancePath: `Assembly/${part.instanceId}`, objectId: part.objectId,
+        sourceModelId: source.version.modelId, sourceVersionId: source.version.versionId, sourceSha256: source.version.modelSha256,
+        placement: part.placement, bytes: source.bytes, ...(part.label === undefined ? {} : { label: part.label }) };
+    });
+    // Retain originals by content identity independently of native embedded copies.
+    const archived = new Set<string>();
+    for (const part of parts) {
+      this.assertSession(input.sessionId);
+      input.signal?.throwIfAborted();
+      if (archived.has(part.sourceSha256)) continue;
+      await this.archiveAssemblySource(part.sourceSha256, part.bytes);
+      archived.add(part.sourceSha256);
+    }
+    this.assertSession(input.sessionId);
+    input.signal?.throwIfAborted();
+    return this.run({ sessionId: input.sessionId, modelId: randomUUID(), title: input.title ?? 'Assembly', parent: null,
+      assembly: { parts, groundedInstanceId: definition.groundedInstanceId, joints: definition.joints },
+      presentationTurn: input.presentationTurn, signal: input.signal });
+  }
+
+  private async archiveAssemblySource(sha256: string, bytes: Buffer): Promise<void> {
+    const directory = join(this.dataDir, 'assembly-sources');
+    const destination = join(directory, `${sha256}.FCStd`);
+    await mkdir(directory, { recursive: true });
+    try {
+      if (digest(await readFile(destination)) !== sha256) throw new Error('Archived assembly source failed its integrity check');
+      return;
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+    const temporary = join(directory, `${sha256}.${randomUUID()}.tmp`);
+    try {
+      await durableWrite(temporary, bytes);
+      await rename(temporary, destination);
+      await syncDirectory(directory);
+    } finally { await rm(temporary, { force: true }).catch(() => undefined); }
+  }
+
+  async editAssembly(input: EditAssemblyInput): Promise<ModelVersion> {
+    await this.admit(input.sessionId);
+    this.assertTurn(input.presentationTurn);
+    assemblyId(input.jointId, 'jointId');
+    if (!input.offsetB) throw new Error('The new joint offsetB placement is required');
+    const offsetB = assemblyPlacement(input.offsetB);
+    const parent = this.store.get(input.sessionId, input.versionId);
+    assertAssembly(parent.inspection);
+    const joint = parent.inspection.assembly.joints.find(joint => joint.jointId === input.jointId);
+    if (!joint) throw new Error('Joint does not exist in the exact assembly version');
+    const ref = input.selection;
+    if (!ref?.instancePath) throw new Error('An exact assembly instance selection is required');
+    assertGeometryReference(await this.getPreview(input.sessionId, input.versionId), ref);
+    const instance = parent.inspection.assembly.instances.find(instance => instance.instancePath === ref.instancePath && instance.objectId === ref.objectId);
+    if (!instance || ![joint.endpointA.instanceId, joint.endpointB.instanceId].includes(instance.instanceId)) throw new Error('Selection must identify an endpoint instance of the requested joint');
+    return this.run({ sessionId: input.sessionId, modelId: parent.modelId, title: parent.title, parent,
+      assemblyEdit: { jointId: input.jointId, offsetB, selection: ref }, presentationTurn: input.presentationTurn, signal: input.signal });
+  }
+
+  async exportModel(input: ExportModelInput): Promise<ModelExport> {
+    await this.admit(input.sessionId);
+    const parent = this.store.get(input.sessionId, input.versionId);
+    const format = modelFormat(input.format);
+    return this.track(this.executeExport(parent, format, input.signal));
+  }
+
+  private async executeExport(parent: StoredVersion, format: string, upstream?: AbortSignal): Promise<ModelExport> {
+    const exportId = randomUUID();
+    const jobDir = join(this.dataDir, 'jobs', exportId);
+    const controller = new AbortController();
+    const signal = upstream ? AbortSignal.any([controller.signal, upstream]) : controller.signal;
+    signal.throwIfAborted();
+    this.active.set(exportId, controller);
+    this.store.startJob(exportId, parent.sessionId, { modelId: parent.modelId, baseVersionId: parent.versionId, operation: 'export' });
+    let bridge: Bridge | undefined;
+    try {
+      await mkdir(jobDir, { recursive: true });
+      const source = join(jobDir, 'model.FCStd');
+      await durableWrite(source, await this.sourceBytes(parent));
+      bridge = await (this.options.launch ?? launchBridge)({ executable: await this.executable(signal), bridgeDir: this.bridgeDir, jobDir, signal });
+      await bridge.call('open_document', { path: source });
+      const name = `${(parent.title.replace(/[^\p{L}\p{N}_.-]/gu, '_').slice(0, 80) || 'model')}-${parent.versionId.slice(0, 8)}.${extensions[format]}`;
+      const path = join(jobDir, name);
+      this.store.updateJob(exportId, { phase: 'exporting' });
+      await bridge.call('export_model', { path, format });
+      const bytes = await readFile(path);
+      if (!bytes.length) throw new Error('FreeCAD produced an empty export');
+      signal.throwIfAborted();
+      const result: ModelExport = { exportId, sessionId: parent.sessionId, modelId: parent.modelId, versionId: parent.versionId,
+        format, fileName: name, sha256: digest(bytes), byteLength: bytes.length };
+      const stage = join(jobDir, 'export');
+      const directory = join(this.dataDir, 'exports', exportId);
+      await mkdir(stage, { recursive: true });
+      await durableWrite(join(stage, name), bytes);
+      await durableWrite(join(stage, 'manifest.json'), JSON.stringify(result));
+      await syncDirectory(stage);
+      await mkdir(dirname(directory), { recursive: true });
+      signal.throwIfAborted();
+      await rename(stage, directory);
+      await syncDirectory(dirname(directory));
+      this.store.finishJob(exportId, 'completed');
+      return result;
+    } catch (error) {
+      this.store.finishJob(exportId, signal.aborted ? 'cancelled' : 'failed', message(error));
+      throw error;
+    } finally { await bridge?.close().catch(() => undefined); this.active.delete(exportId); }
+  }
+
+  async getExportFile(sessionId: string, exportId: string): Promise<{ path: string; fileName: string; mimeType: string }> {
+    await this.admit(sessionId);
+    if (!uuidPattern.test(exportId)) throw new Error('Invalid export identity');
+    const directory = join(this.dataDir, 'exports', exportId);
+    const manifest = JSON.parse(await readFile(join(directory, 'manifest.json'), 'utf8')) as ModelExport;
+    if (manifest.sessionId !== sessionId || manifest.exportId !== exportId || basename(manifest.fileName) !== manifest.fileName) throw new Error('Export not found in this session');
+    this.store.get(sessionId, manifest.versionId);
+    const path = join(directory, manifest.fileName);
+    if (await realpath(path) !== join(await realpath(this.dataDir), 'exports', exportId, manifest.fileName)
+      || digest(await readFile(path)) !== manifest.sha256) throw new Error('Export failed its integrity check');
+    return { path, fileName: manifest.fileName, mimeType: mimeTypes[manifest.format] ?? 'application/octet-stream' };
+  }
+
+  async getExportChunk(sessionId: string, exportId: string, offset: number): Promise<{ data: string; offset: number; total: number; eof: boolean; fileName: string; mimeType: string }> {
+    await this.admit(sessionId);
+    if (!Number.isSafeInteger(offset) || offset < 0) throw new Error('Invalid export chunk offset');
+    const key = JSON.stringify([sessionId, exportId]);
+    let verified = this.verifiedExports.get(key);
+    if (!verified) {
+      const file = await this.getExportFile(sessionId, exportId);
+      const info = await stat(file.path);
+      verified = { ...file, size: info.size, mtimeMs: info.mtimeMs, ctimeMs: info.ctimeMs };
+      // Retain only file identities, never complete exports in memory.
+      if (this.verifiedExports.size >= 32) this.verifiedExports.delete(this.verifiedExports.keys().next().value!);
+      this.verifiedExports.set(key, verified);
+    }
+    const handle = await open(verified.path, 'r');
+    try {
+      const info = await handle.stat();
+      if (info.size !== verified.size || info.mtimeMs !== verified.mtimeMs || info.ctimeMs !== verified.ctimeMs) {
+        this.verifiedExports.delete(key);
+        throw new Error('Export changed after verification; download it again');
+      }
+      if (offset > info.size) throw new Error('Export chunk is beyond the end of the file');
+      const bytes = Buffer.alloc(Math.min(64 * 1024, info.size - offset));
+      const { bytesRead } = await handle.read(bytes, 0, bytes.length, offset);
+      if (bytesRead !== bytes.length) throw new Error('Export file was truncated while downloading');
+      return { data: bytes.toString('base64'), offset, total: info.size, eof: offset + bytesRead === info.size, fileName: verified.fileName, mimeType: verified.mimeType };
+    } finally { await handle.close(); }
   }
 
   async listVersions(sessionId: string): Promise<ModelVersion[]> {
-    this.assertSession(sessionId); return this.store.list(sessionId);
+    await this.admit(sessionId); return this.store.list(sessionId);
   }
-
   async getVersion(sessionId: string, versionId: string): Promise<ModelVersion> {
-    this.assertSession(sessionId); return this.store.publicVersion(this.store.get(sessionId, versionId));
+    await this.admit(sessionId); return this.store.publicVersion(this.store.get(sessionId, versionId));
+  }
+  async getPreview(sessionId: string, versionId: string): Promise<PreviewScene> {
+    await this.admit(sessionId);
+    return JSON.parse(await readFile(this.store.get(sessionId, versionId).previewPath, 'utf8')) as PreviewScene;
+  }
+  async listEditors(sessionId: string): Promise<EditorRecord[]> {
+    await this.admit(sessionId); return this.store.listEditors(sessionId);
+  }
+  async listJobs(sessionId: string): Promise<JobRecord[]> {
+    await this.admit(sessionId); return this.store.listJobs(sessionId);
+  }
+  async listEvents(sessionId: string, afterSequence = 0): Promise<ModelEvent[]> {
+    await this.admit(sessionId); return this.store.listEvents(sessionId, afterSequence);
+  }
+  async cancelJob(sessionId: string, jobId: string): Promise<JobRecord> {
+    await this.admit(sessionId);
+    const job = this.store.getJob(sessionId, jobId);
+    if (job.state === 'running' && job.operation === 'open-editor') throw new Error('人工编辑窗口不能作为建模任务终止，请在 FreeCAD 中自行关闭窗口。');
+    this.active.get(job.jobId)?.abort(new Error('Task cancelled by user'));
+    return this.store.getJob(sessionId, jobId);
+  }
+  async selectCurrent(sessionId: string, versionId: string, expectedCurrentVersionId: string | null): Promise<ModelVersion> {
+    await this.admit(sessionId);
+    const selected = this.store.selectCurrent(sessionId, versionId, expectedCurrentVersionId);
+    for (const editor of this.store.listEditors(sessionId)) {
+      if (editor.modelId === selected.modelId && editor.baseVersionId === versionId) {
+        this.store.updateEditor(sessionId, editor.editId, { advance: true, expectedCurrentVersionId: versionId });
+      }
+    }
+    return selected;
   }
 
-  async getPreview(sessionId: string, versionId: string): Promise<PreviewScene> {
-    this.assertSession(sessionId);
-    const version = this.store.get(sessionId, versionId);
-    return JSON.parse(await readFile(version.previewPath, 'utf8')) as PreviewScene;
+  async openEditor(sessionId: string, versionId: string): Promise<EditorRecord> {
+    await this.admit(sessionId);
+    const parent = this.store.get(sessionId, versionId);
+    if (this.editorLocks.has(parent.modelId)) throw new Error('An editor is already opening for this model');
+    this.editorLocks.add(parent.modelId);
+    const operation = this.launchEditor(parent);
+    return this.track(operation).finally(() => this.editorLocks.delete(parent.modelId));
+  }
+
+  private async launchEditor(parent: StoredVersion): Promise<EditorRecord> {
+    const editId = randomUUID();
+    const workspace = join(this.dataDir, 'editors', editId);
+    const expectedCurrentVersionId = this.store.current(parent.sessionId, parent.modelId);
+    const record: EditorRecord = { editId, sessionId: parent.sessionId, modelId: parent.modelId,
+      baseVersionId: parent.versionId, expectedCurrentVersionId, advance: expectedCurrentVersionId === parent.versionId,
+      workspace, createdAt: new Date().toISOString(), state: 'opening' };
+    const jobId = randomUUID();
+    const controller = new AbortController();
+    this.store.startJob(jobId, parent.sessionId, { modelId: parent.modelId, baseVersionId: parent.versionId, operation: 'open-editor' });
+    this.store.putEditor(record);
+    let bridge: Bridge | undefined;
+    let handedOff = false;
+    try {
+      const bytes = await this.sourceBytes(parent);
+      await mkdir(workspace, { recursive: true });
+      const path = join(workspace, 'model.FCStd');
+      await durableWrite(path, bytes);
+      bridge = await (this.options.launch ?? launchBridge)({ executable: await this.executable(controller.signal),
+        bridgeDir: this.bridgeDir, jobDir: workspace, mode: 'manual' });
+      handedOff = true;
+      if (!bridge.detach) throw new Error('FreeCAD bridge does not support independent manual editors');
+      await bridge.call('open_document', { path });
+      await bridge.call('start_manual_watch');
+      // Once the observer is installed this is a user-owned editing session.
+      // Detach removes cancellation hooks; neither disposal nor a later task may kill it.
+      await bridge.detach();
+      this.store.updateEditor(parent.sessionId, editId, { state: 'open' });
+      this.store.finishJob(jobId, 'completed');
+      return this.store.getEditor(parent.sessionId, editId);
+    } catch (error) {
+      this.store.updateEditor(parent.sessionId, editId, { state: 'error', lastError: message(error) });
+      this.store.finishJob(jobId, controller.signal.aborted ? 'cancelled' : 'failed', message(error));
+      throw error;
+    } finally {
+      if (handedOff) await bridge?.detach?.().catch(() => undefined);
+      else await bridge?.close().catch(() => undefined);
+    }
+  }
+
+  /** Saved snapshots are durable even while DSH is stopped. Only these bytes are imported. */
+  async syncEditors(): Promise<void> {
+    if (this.disposed) return;
+    await this.ready;
+    if (this.disposed) return;
+    if (this.scanning) return this.scanning;
+    this.scanning = this.scanEditors().finally(() => { this.scanning = undefined; });
+    return this.scanning;
+  }
+
+  private async scanEditors(): Promise<void> {
+    for (const editor of this.store.listEditors()) {
+      if (this.disposed) break;
+      if (this.deferredEditors.has(editor.editId)) continue;
+      try {
+        try {
+          const state = JSON.parse(await readFile(join(editor.workspace, 'editor-state.json'), 'utf8')) as { state: string; error?: string; pid?: number };
+          let next = state.state === 'closed' ? 'closed' : state.state === 'error' ? 'error' : 'open';
+          if (typeof state.pid === 'number' && Number.isSafeInteger(state.pid) && state.pid > 0 && next !== 'closed') {
+            try { process.kill(state.pid, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') next = 'closed'; }
+          }
+          this.store.updateEditor(editor.sessionId, editor.editId, { state: next as EditorRecord['state'], ...(state.error ? { lastError: state.error } : {}) });
+        } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+        let entries: string[];
+        try { entries = await readdir(join(editor.workspace, 'saves')); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
+        const saves: SavedSnapshot[] = [];
+        for (const saveId of entries.filter(name => uuidPattern.test(name))) {
+          if (this.store.getSaveResult(editor.editId, saveId) || this.deferredSaves.has(`${editor.editId}/${saveId}`)) continue;
+          try {
+            const snapshot = JSON.parse(await readFile(join(editor.workspace, 'saves', saveId, 'snapshot.json'), 'utf8')) as SavedSnapshot;
+            if (snapshot.schemaVersion !== 1 || snapshot.saveId !== saveId || !/^[a-f0-9]{64}$/.test(snapshot.modelSha256) || !Number.isFinite(Date.parse(snapshot.createdAt))) throw new Error('Invalid manual save manifest');
+            saves.push(snapshot);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+              this.store.markSaveFailed(editor.editId, saveId, message(error));
+              this.store.updateEditor(editor.sessionId, editor.editId, { lastError: message(error) });
+            }
+          }
+        }
+        saves.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.saveId.localeCompare(b.saveId));
+        for (const save of saves) {
+          if (this.disposed) break;
+          await this.importManualSave(this.store.getEditor(editor.sessionId, editor.editId), save);
+          if (this.deferredEditors.has(editor.editId)) break;
+        }
+      } catch (error) { this.store.updateEditor(editor.sessionId, editor.editId, { lastError: message(error) }); }
+    }
+  }
+
+  private async importManualSave(editor: EditorRecord, save: SavedSnapshot): Promise<void> {
+    const jobId = randomUUID();
+    const jobDir = join(this.dataDir, 'jobs', jobId);
+    const versionId = randomUUID();
+    const controller = new AbortController();
+    this.active.set(jobId, controller);
+    this.store.startJob(jobId, editor.sessionId, { modelId: editor.modelId, baseVersionId: editor.baseVersionId, operation: 'manual-save' });
+    let bridge: Bridge | undefined;
+    let published = false;
+    try {
+      const source = join(editor.workspace, 'saves', save.saveId, 'model.FCStd');
+      if (await realpath(source) !== join(await realpath(this.dataDir), 'editors', editor.editId, 'saves', save.saveId, 'model.FCStd')) throw new Error('Manual snapshots cannot be symbolic links');
+      const bytes = await readFile(source);
+      if (digest(bytes) !== save.modelSha256) throw new Error('Manual save failed its integrity check');
+      await mkdir(jobDir, { recursive: true });
+      const path = join(jobDir, 'model.FCStd');
+      await durableWrite(path, bytes);
+      bridge = await (this.options.launch ?? launchBridge)({ executable: await this.executable(controller.signal), bridgeDir: this.bridgeDir, jobDir, signal: controller.signal });
+      this.store.updateJob(jobId, { phase: 'checking' });
+      await bridge.call('open_document', { path });
+      const inspection = await bridge.call<ModelInspection>('inspect');
+      assertInspection(inspection);
+      const preview = await bridge.call<PreviewScene>('preview', { modelId: editor.modelId, versionId });
+      assertPreview(preview, editor.modelId, versionId, inspection);
+      controller.signal.throwIfAborted();
+      const parent = this.store.get(editor.sessionId, editor.baseVersionId);
+      await this.publishFiles({ modelId: editor.modelId, versionId, sessionId: editor.sessionId,
+        parentVersionId: editor.baseVersionId, title: parent.title, source: 'manual', createdAt: save.createdAt, inspection,
+        ...(parent.presentationTurn === undefined ? {} : { presentationTurn: parent.presentationTurn }) },
+        bytes, preview, jobDir, editor.expectedCurrentVersionId, editor.advance,
+        { jobId, eventKind: 'manual', editId: editor.editId, saveId: save.saveId }, controller.signal);
+      published = true;
+    } catch (error) {
+      if (!published && !(error instanceof PublicationDeferredError)) {
+        this.store.finishJob(jobId, controller.signal.aborted ? 'cancelled' : 'failed', message(error));
+        // Host shutdown is recoverable. An explicit cancellation or invalid save is not replayed.
+        if (!this.disposed) this.store.markSaveFailed(editor.editId, save.saveId, message(error));
+        this.store.updateEditor(editor.sessionId, editor.editId, { lastError: message(error) });
+      } else if (error instanceof PublicationDeferredError) {
+        this.deferredSaves.add(`${editor.editId}/${save.saveId}`);
+        this.deferredEditors.add(editor.editId);
+        this.recoveryWarnings.push(message(error));
+        this.store.updateEditor(editor.sessionId, editor.editId, { lastError: message(error) });
+      }
+    } finally {
+      await bridge?.close().catch(() => undefined);
+      this.active.delete(jobId);
+    }
   }
 
   async dispose(): Promise<void> {
     if (this.disposed) return;
     this.disposed = true;
-    for (const controller of this.active.values()) controller.abort();
-    await Promise.allSettled([...this.pending]);
+    if (this.pollTimer) clearInterval(this.pollTimer);
+    this.installationController.abort();
+    for (const controller of this.active.values()) controller.abort(new Error('FreeCAD host is stopping'));
+    await Promise.allSettled([this.ready, ...this.pending, ...(this.scanning ? [this.scanning] : []), ...(this.installation ? [this.installation] : [])]);
     this.store.close();
+  }
+
+  private async admit(sessionId: string): Promise<void> {
+    this.assertSession(sessionId);
+    await this.ready;
+    this.assertSession(sessionId);
   }
 
   private assertSession(sessionId: string): void {
     if (this.disposed) throw new Error('FreeCAD service has been disposed');
     if (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.length > 512) throw new Error('A valid session is required');
   }
-
-  private async run(input: {
-    sessionId: string; modelId: string; title: string; parameters: BracketParameters;
-    parent: StoredVersion | null; signal?: AbortSignal;
-  }): Promise<ModelVersion> {
+  private assertTurn(turn: number | undefined): void {
+    if (turn !== undefined && (!Number.isSafeInteger(turn) || turn < 0)) throw new Error('A valid conversation turn is required');
+  }
+  private async track<T>(operation: Promise<T>): Promise<T> {
+    this.pending.add(operation);
+    try { return await operation; } finally { this.pending.delete(operation); }
+  }
+  private async run(input: TaskInput): Promise<ModelVersion> {
     if (this.modelLocks.has(input.modelId)) throw new Error('A task is already running for this model. Wait for it to finish.');
     this.modelLocks.add(input.modelId);
-    const operation = this.execute(input);
-    this.pending.add(operation);
-    try { return await operation; }
-    finally { this.modelLocks.delete(input.modelId); this.pending.delete(operation); }
+    try { return await this.track(this.execute(input)); }
+    finally { this.modelLocks.delete(input.modelId); }
+  }
+  private async sourceBytes(parent: StoredVersion): Promise<Buffer> {
+    const bytes = await readFile(parent.modelPath);
+    if (digest(bytes) !== parent.modelSha256) throw new Error('Source version failed its integrity check');
+    return bytes;
   }
 
-  private async execute(input: {
-    sessionId: string; modelId: string; title: string; parameters: BracketParameters;
-    parent: StoredVersion | null; signal?: AbortSignal;
-  }): Promise<ModelVersion> {
+  private async execute(input: TaskInput): Promise<ModelVersion> {
     const jobId = randomUUID();
     const versionId = randomUUID();
     const jobDir = join(this.dataDir, 'jobs', jobId);
@@ -149,74 +646,247 @@ export class FreeCadService {
     const expectedCurrent = this.store.current(input.sessionId, input.modelId);
     const advance = !input.parent || expectedCurrent === input.parent.versionId;
     this.active.set(jobId, controller);
-    this.store.startJob(jobId, input.sessionId);
+    this.store.startJob(jobId, input.sessionId, { modelId: input.modelId, baseVersionId: input.parent?.versionId ?? null,
+      operation: input.assembly ? 'create-assembly' : input.assemblyEdit ? 'edit-assembly' : input.importedFrom ? 'import' : input.operation ? input.operation.kind : input.parent ? 'change-hole' : 'create-bracket' });
     let bridge: Bridge | undefined;
     let committed = false;
     try {
-      let executable = await this.findExecutable();
-      if (!executable && !this.options.launch) {
-        this.installation ??= installFreeCad(this.dataDir, { signal }).finally(() => { this.installation = undefined; });
-        executable = await this.installation;
-      }
-      signal.throwIfAborted();
+      const source = input.parent ? await this.sourceBytes(input.parent) : undefined;
+      const executable = await this.executable(signal);
+      let modelPath = '';
+      let attemptDirectory = '';
       await mkdir(jobDir, { recursive: true });
-      const modelPath = join(jobDir, 'model.FCStd');
-      bridge = await (this.options.launch ?? launchBridge)({ executable: executable ?? 'test-freecad',
-        bridgeDir: this.bridgeDir, jobDir, signal });
-      if (input.parent) {
-        const sourceBytes = await readFile(input.parent.modelPath);
-        if (createHash('sha256').update(sourceBytes).digest('hex') !== input.parent.modelSha256) throw new Error('Source version failed its integrity check');
-        await copyFile(input.parent.modelPath, modelPath);
-        await bridge.call('open_document', { path: modelPath });
-        await bridge.call('set_hole_diameter', { diameter: input.parameters.holeDiameter });
-      } else {
-        await bridge.call('create_bracket', { ...input.parameters, outputPath: modelPath });
+      const start = async (attempt: number) => {
+        signal.throwIfAborted();
+        attemptDirectory = join(jobDir, `attempt-${attempt}`);
+        await mkdir(attemptDirectory, { recursive: true });
+        modelPath = join(attemptDirectory, 'model.FCStd');
+        bridge = await (this.options.launch ?? launchBridge)({ executable, bridgeDir: this.bridgeDir, jobDir: attemptDirectory, signal });
+        this.store.updateJob(jobId, { phase: 'modeling' });
+        if (source) {
+          await durableWrite(modelPath, source);
+          await bridge.call('open_document', { path: modelPath });
+          if (input.assemblyEdit) await bridge.call('edit_assembly', input.assemblyEdit);
+          else if (input.operation) await bridge.call('edit_model', { operation: input.operation });
+          else await bridge.call('set_hole_diameter', { diameter: input.parameters!.holeDiameter });
+        } else if (input.assembly) {
+          const sourceDirectory = join(attemptDirectory, 'parts');
+          await mkdir(sourceDirectory, { recursive: true });
+          const paths = new Map<string, string>();
+          const parts = [];
+          for (const part of input.assembly.parts) {
+            signal.throwIfAborted();
+            let path = paths.get(part.sourceSha256);
+            if (!path) {
+              path = join(sourceDirectory, `${part.sourceSha256}.FCStd`);
+              await durableWrite(path, part.bytes); paths.set(part.sourceSha256, path);
+            }
+            const { bytes: _bytes, ...metadata } = part;
+            parts.push({ ...metadata, path });
+          }
+          await bridge.call('create_assembly', { parts, groundedInstanceId: input.assembly.groundedInstanceId,
+            joints: input.assembly.joints, output: modelPath });
+        } else if (input.importedFrom && input.importBytes) {
+          const importPath = join(attemptDirectory, `source.${extensions[input.importedFrom.format]}`);
+          await durableWrite(importPath, input.importBytes);
+          await bridge.call('import_model', { path: importPath, format: input.importedFrom.format, label: input.title, output: modelPath });
+        } else await bridge.call('create_bracket', { ...input.parameters, outputPath: modelPath });
+      };
+      const inspectSaved = async () => {
+        signal.throwIfAborted();
+        this.store.updateJob(jobId, { phase: 'checking' });
+        await bridge!.call('save', { path: modelPath });
+        await bridge!.call('close_document');
+        await bridge!.call('open_document', { path: modelPath });
+        const report = await bridge!.call<ModelInspection>('inspect');
+        assertInspection(report, input.parameters);
+        if (input.operation && input.parent) assertOperationResult(input.parent.inspection, report, input.operation);
+        if (input.assembly) assertAssemblyResult(report, { groundedInstanceId: input.assembly.groundedInstanceId,
+          instances: input.assembly.parts, joints: input.assembly.joints });
+        if (input.assemblyEdit && input.parent?.inspection.assembly) {
+          const expected = input.parent.inspection.assembly;
+          assertAssemblyResult(report, { ...expected, joints: expected.joints.map(joint => joint.jointId === input.assemblyEdit!.jointId
+            ? { ...joint, offsetB: input.assemblyEdit!.offsetB } : joint) });
+        }
+        return report;
+      };
+      let inspection: ModelInspection | undefined;
+      // Two bounded repairs: recompute the current document, then rebuild from the immutable source.
+      // Authentication/protocol/path errors and cancellation are never retried.
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        this.store.updateJob(jobId, { attempt, phase: attempt === 1 ? 'preparing' : 'repairing' });
+        try {
+          if (attempt === 1) await start(attempt);
+          else if (attempt === 2 && bridge) await bridge.call('recompute_document');
+          else { await bridge?.close().catch(() => undefined); bridge = undefined; await start(attempt); }
+          inspection = await inspectSaved();
+          break;
+        } catch (error) {
+          signal.throwIfAborted();
+          const recoverable = error instanceof BridgeRpcError ? [-32000, -32014, -32015].includes(error.code)
+            : /geometry|recompute|valid single solid|Unexpected parameter|Measured hole/i.test(message(error));
+          const canRebuild = attempt === 2 && error instanceof BridgeRpcError && [-32010, -32601].includes(error.code);
+          // Imported documents and arbitrary edits never receive bracket-specific repairs.
+          if (!input.parameters || attempt === 3 || (!recoverable && !canRebuild)) throw error;
+          this.store.updateJob(jobId, { phase: 'repairing', error: message(error) });
+        }
       }
-      signal.throwIfAborted();
-      await bridge.call('save', { path: modelPath });
-      // Reopen the saved result: validate persisted state rather than only in-memory state.
-      await bridge.call('close_document');
-      await bridge.call('open_document', { path: modelPath });
-      const inspection = await bridge.call<ModelInspection>('inspect');
-      assertInspection(inspection, input.parameters);
-      const preview = await bridge.call<PreviewScene>('preview', { modelId: input.modelId, versionId });
+      if (!inspection) throw new Error('Model inspection did not complete');
+      const preview = await bridge!.call<PreviewScene>('preview', { modelId: input.modelId, versionId });
       assertPreview(preview, input.modelId, versionId, inspection);
       signal.throwIfAborted();
-      const stage = join(jobDir, 'publish');
-      const destination = join(this.dataDir, 'versions', versionId);
-      await mkdir(stage, { recursive: true });
-      const modelBytes = await readFile(modelPath);
-      await durableWrite(join(stage, 'model.FCStd'), modelBytes);
-      await durableWrite(join(stage, 'preview.json'), JSON.stringify(preview));
-      await durableWrite(join(stage, 'inspection.json'), JSON.stringify(inspection));
-      await syncDirectory(stage);
-      await mkdir(dirname(destination), { recursive: true });
-      signal.throwIfAborted();
-      await rename(stage, destination);
-      await syncDirectory(dirname(destination));
-      await syncDirectory(this.dataDir);
-      // No cancellation checks inside the commit boundary: the outcome is now unambiguous.
-      const version = this.store.publish({ modelId: input.modelId, versionId, sessionId: input.sessionId,
+      const version = await this.publishFiles({ modelId: input.modelId, versionId, sessionId: input.sessionId,
         parentVersionId: input.parent?.versionId ?? null, title: input.title, createdAt: new Date().toISOString(),
-        source: 'agent', inspection, modelPath: join(destination, 'model.FCStd'),
-        previewPath: join(destination, 'preview.json'), modelSha256: createHash('sha256').update(modelBytes).digest('hex'),
-      }, expectedCurrent, advance);
+        source: input.importedFrom ? 'import' : 'agent', inspection,
+        ...(input.importedFrom ? { importedFrom: input.importedFrom } : {}),
+        ...(input.presentationTurn === undefined ? {} : { presentationTurn: input.presentationTurn }) }, await readFile(modelPath), preview, jobDir, expectedCurrent, advance,
+        { jobId, eventKind: input.importedFrom ? 'import' : 'agent' }, signal);
       committed = true;
-      this.store.finishJob(jobId, 'completed');
       return version;
     } catch (error) {
-      if (!committed) this.store.finishJob(jobId, signal.aborted ? 'cancelled' : 'failed', error instanceof Error ? error.message : String(error));
+      if (!committed && !(error instanceof PublicationDeferredError)) this.store.finishJob(jobId, signal.aborted ? 'cancelled' : 'failed', message(error));
+      if (error instanceof PublicationDeferredError) this.recoveryWarnings.push(message(error));
       throw error;
     } finally {
       await bridge?.close().catch(() => undefined);
       this.active.delete(jobId);
-      // Keep logs and isolated failed work for diagnosis. Published resources live elsewhere.
       if (committed) await rm(join(jobDir, 'model.FCStd'), { force: true }).catch(() => undefined);
+    }
+  }
+
+  private async publishFiles(version: Omit<StoredVersion, 'modelPath' | 'previewPath' | 'modelSha256'>,
+    bytes: Buffer, preview: PreviewScene, jobDir: string, expectedCurrent: string | null, advance: boolean,
+    context: Publication['context'], signal: AbortSignal): Promise<ModelVersion> {
+    const stage = join(jobDir, 'publish');
+    const destination = join(this.dataDir, 'versions', version.versionId);
+    const stored: StoredVersion = { ...version, modelPath: join(destination, 'model.FCStd'),
+      previewPath: join(destination, 'preview.json'), modelSha256: digest(bytes) };
+    const previewBytes = Buffer.from(JSON.stringify(preview));
+    const inspectionBytes = Buffer.from(JSON.stringify(version.inspection));
+    const manifest: Publication = { schemaVersion: 1, version: stored, expectedCurrent, advance, context,
+      previewSha256: digest(previewBytes), inspectionSha256: digest(inspectionBytes) };
+    this.store.updateJob(context.jobId, { phase: 'publishing' });
+    await mkdir(stage, { recursive: true });
+    await durableWrite(join(stage, 'model.FCStd'), bytes);
+    await durableWrite(join(stage, 'preview.json'), previewBytes);
+    await durableWrite(join(stage, 'inspection.json'), inspectionBytes);
+    await durableWrite(join(stage, 'manifest.json'), JSON.stringify(manifest));
+    await syncDirectory(stage);
+    await mkdir(dirname(destination), { recursive: true });
+    signal.throwIfAborted();
+    // The directory rename is the durable decision to publish. Recovery only replays
+    // validated publications past this boundary, never CAD execution or partial work.
+    await rename(stage, destination);
+    try {
+      await syncDirectory(dirname(destination));
+      await syncDirectory(this.dataDir);
+      return this.store.publish(stored, expectedCurrent, advance, context);
+    } catch (error) { throw new PublicationDeferredError(error); }
+  }
+
+  private async recoverPublications(): Promise<void> {
+    let entries: string[];
+    try { entries = await readdir(join(this.dataDir, 'versions')); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+    const pending = new Map<string, Publication>();
+    for (const id of entries.filter(name => uuidPattern.test(name))) {
+      const directory = join(this.dataDir, 'versions', id);
+      try {
+        let manifest: Publication;
+        try { manifest = JSON.parse(await readFile(join(directory, 'manifest.json'), 'utf8')) as Publication; }
+        catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
+        const v = manifest.version;
+        if (manifest.schemaVersion !== 1 || v.versionId !== id || v.modelPath !== join(directory, 'model.FCStd') || v.previewPath !== join(directory, 'preview.json')) throw new Error('Invalid publication recovery manifest');
+        try { this.store.get(v.sessionId, id); continue; } catch { /* not committed */ }
+        const job = this.store.getJob(v.sessionId, manifest.context.jobId);
+        if (job.state !== 'interrupted') continue;
+        if (await realpath(v.modelPath) !== join(await realpath(this.dataDir), 'versions', id, 'model.FCStd') || digest(await readFile(v.modelPath)) !== v.modelSha256) throw new Error('Recovered publication failed its integrity check');
+        const preview = await readFile(v.previewPath);
+        const inspection = await readFile(join(directory, 'inspection.json'));
+        if (digest(preview) !== manifest.previewSha256 || digest(inspection) !== manifest.inspectionSha256 || digest(Buffer.from(JSON.stringify(v.inspection))) !== manifest.inspectionSha256) throw new Error('Recovered preview or inspection failed its integrity check');
+        assertInspection(v.inspection);
+        assertPreview(JSON.parse(preview.toString('utf8')) as PreviewScene, v.modelId, id, v.inspection);
+        pending.set(id, manifest);
+      } catch (error) {
+        this.recoveryWarnings.push(`Publication ${id}: ${message(error)}`);
+      }
+    }
+    // A publication may depend on another recovered version. UUID directory
+    // order does not encode lineage, so drain ready parents before children.
+    while (pending.size) {
+      let progressed = false;
+      for (const [id, manifest] of pending) {
+        const parent = manifest.version.parentVersionId;
+        if (parent && pending.has(parent)) continue;
+        try { this.store.publish(manifest.version, manifest.expectedCurrent, manifest.advance, { ...manifest.context, recovery: true }); }
+        catch (error) { this.recoveryWarnings.push(`Publication ${id}: ${message(error)}`); }
+        pending.delete(id); progressed = true;
+      }
+      if (!progressed) {
+        this.recoveryWarnings.push('Publication recovery contains an unresolved version dependency');
+        break;
+      }
     }
   }
 }
 
-export function assertInspection(value: ModelInspection, expected: BracketParameters): void {
+export function validateOperation(value: ModelOperation): void {
+  if (!value || typeof value !== 'object' || typeof value.objectId !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(value.objectId)) throw new Error('A valid target objectId is required');
+  const finite = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n) && Math.abs(n) <= 1e7;
+  const vector = (v: unknown): v is number[] => Array.isArray(v) && v.length === 3 && v.every(finite);
+  if (value.kind === 'set-property') {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(value.property) || !finite(value.value)) throw new Error('A numeric property name and finite value are required');
+  } else if (value.kind === 'translate') {
+    if (!vector(value.vector)) throw new Error('Translation requires three finite millimeter coordinates');
+  } else if (value.kind === 'cut-cylinder') {
+    if (!finite(value.diameter) || value.diameter <= 0 || !finite(value.depth) || value.depth <= 0 || !vector(value.position) || !vector(value.direction) || Math.hypot(...value.direction) < 1e-9) throw new Error('Cylinder dimensions and direction must be positive and nonzero');
+  } else if (value.kind === 'scale-mesh') {
+    if (!finite(value.factor) || value.factor <= 0 || value.factor > 1000) throw new Error('Mesh scale must be greater than zero and no larger than 1000');
+  } else throw new Error('Unsupported model operation');
+}
+
+export function assertOperationResult(before: ModelInspection, after: ModelInspection, operation: ModelOperation): void {
+  const close = (a: number, b: number) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 1e-5 * Math.max(1, Math.abs(b));
+  const oldObject = before.objects?.find(object => object.objectId === operation.objectId);
+  const newObject = after.objects?.find(object => object.objectId === operation.objectId);
+  if (operation.kind === 'set-property') {
+    const property = after.editableProperties?.find(property => property.objectId === operation.objectId && property.name === operation.property);
+    if (!property || !close(property.value, operation.value)) throw new Error('Saved parameter differs from the requested value');
+  } else if (operation.kind === 'cut-cylinder') {
+    if (!(after.geometry.volume < before.geometry.volume - 1e-7)) throw new Error('The cylinder did not remove material from the model');
+  } else {
+    if (!oldObject?.bounds || !newObject?.bounds) throw new Error('Edited object has no measurable bounds');
+    for (let axis = 0; axis < 3; axis++) {
+      if (operation.kind === 'translate') {
+        if (!(['min', 'max'] as const).every(end => close(newObject.bounds![end][axis], oldObject.bounds![end][axis] + operation.vector[axis]))) throw new Error('Saved object was not translated as requested');
+      } else if (!close(newObject.bounds.max[axis] - newObject.bounds.min[axis], (oldObject.bounds.max[axis] - oldObject.bounds.min[axis]) * operation.factor)) throw new Error('Saved mesh was not scaled as requested');
+    }
+  }
+  if (operation.kind !== 'set-property') {
+    for (const object of before.objects ?? []) {
+      if (object.objectId === operation.objectId) continue;
+      const current = after.objects?.find(candidate => candidate.objectId === object.objectId);
+      if (!current || (object.volume !== undefined && (current.volume === undefined || !close(current.volume, object.volume)))
+        || (object.bounds && (!current.bounds || !(['min', 'max'] as const).every(end => object.bounds![end].every((n, axis) => close(n, current.bounds![end][axis])))))) {
+        throw new Error('An unrelated object changed during the edit');
+      }
+    }
+  }
+}
+
+export function assertInspection(value: ModelInspection, expected?: BracketParameters): void {
+  if (!value?.geometry?.valid || !value.checks?.length || value.checks.some(check => !check.passed)) throw new Error('FreeCAD geometry checks failed');
+  if (value.kind === 'document' || value.kind === 'assembly') {
+    const box = value.geometry.bounds;
+    if (!value.objects?.length || !Number.isFinite(value.geometry.volume) || value.geometry.volume < 0
+      || !box || ![box.min, box.max].every(v => Array.isArray(v) && v.length === 3 && v.every(Number.isFinite))
+      || box.min.some((n, axis) => n > box.max[axis])) throw new Error('Document geometry or bounds are invalid');
+    if (expected) throw new Error('Bracket operation returned an incompatible document');
+    if (value.kind === 'assembly') assertAssembly(value);
+    return;
+  }
+  expected ??= value.parameters ? validateParameters(value.parameters) : undefined;
+  if (!expected || !value.parameters) throw new Error('Model inspection lacks supported geometry');
   if (!value?.geometry?.valid || value.geometry.solidCount !== 1 || !Number.isFinite(value.geometry.volume) || value.geometry.volume <= 0) {
     throw new Error('Result is not a valid single solid');
   }
@@ -224,14 +894,18 @@ export function assertInspection(value: ModelInspection, expected: BracketParame
   for (const key of Object.keys(expected) as (keyof BracketParameters)[]) {
     if (!Number.isFinite(value.parameters[key]) || Math.abs(value.parameters[key] - expected[key]) > 1e-6) throw new Error(`Unexpected parameter change: ${key}`);
   }
-  if (!Number.isFinite(value.geometry.holeDiameter) || Math.abs(value.geometry.holeDiameter - expected.holeDiameter) > 1e-6) throw new Error('Measured hole diameter differs from the request');
+  if (value.geometry.holeDiameter === null || !Number.isFinite(value.geometry.holeDiameter) || Math.abs(value.geometry.holeDiameter - expected.holeDiameter) > 1e-6) throw new Error('Measured hole diameter differs from the request');
 }
 
 export function assertPreview(scene: PreviewScene, modelId: string, versionId: string, inspection: ModelInspection): void {
   if (scene?.schemaVersion !== 1 || scene.modelId !== modelId || scene.versionId !== versionId || scene.units !== 'mm' || !scene.meshes?.length) {
     throw new Error('Preview identity or geometry is missing');
   }
+  const identities = new Set<string>();
   for (const mesh of scene.meshes) {
+    const identity = JSON.stringify([mesh.objectId, mesh.instancePath ?? null]);
+    if (identities.has(identity)) throw new Error('Preview has duplicate object/instance identity');
+    identities.add(identity);
     if (mesh.positions.length % 3 || mesh.indices.length % 3 || !mesh.indices.length || !mesh.positions.every(Number.isFinite)) throw new Error('Invalid preview mesh');
     if (mesh.indices.some(index => !Number.isInteger(index) || index < 0 || index >= mesh.positions.length / 3)) throw new Error('Preview index out of bounds');
     let end = 0;
@@ -239,7 +913,15 @@ export function assertPreview(scene: PreviewScene, modelId: string, versionId: s
       if (face.start !== end || !Number.isInteger(face.count) || face.count <= 0) throw new Error('Incomplete face picking map');
       end += face.count;
     }
-    if (end !== mesh.indices.length / 3) throw new Error('Face picking map does not cover the mesh');
+    if (mesh.geometryKind === 'mesh') {
+      if (mesh.faces.length || mesh.edges.length) throw new Error('Mesh preview must not invent CAD face or edge references');
+    } else if (end !== mesh.indices.length / 3) throw new Error('Face picking map does not cover the mesh');
+  }
+  if (inspection.kind === 'document' || inspection.kind === 'assembly') {
+    if (!inspection.objects?.every(object => scene.meshes.some(mesh => mesh.objectId === object.objectId && mesh.instancePath === object.instancePath))) throw new Error('A document object or assembly instance is missing from its preview');
+    if (inspection.kind === 'assembly' && (!inspection.assembly?.instances.every(instance => scene.meshes.some(mesh => mesh.objectId === instance.objectId && mesh.instancePath === instance.instancePath))
+      || scene.meshes.some(mesh => !inspection.assembly?.instances.some(instance => instance.objectId === mesh.objectId && instance.instancePath === mesh.instancePath)))) throw new Error('Assembly preview contains an unrecognized or missing instance');
+    return;
   }
   const body = scene.meshes.find(mesh => mesh.objectId === inspection.objectId);
   if (!body || !inspection.geometry.cylinderFaces.every(face => body.faces.some(map => map.elementKey === face.elementKey))) {

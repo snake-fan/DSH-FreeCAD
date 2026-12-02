@@ -2,13 +2,36 @@
 
 面向 DeepSeek Harness 的 FreeCAD 建模插件。通过对话和模型引用完成零件、装配与工程图工作，在会话中直接预览，并可在右侧面板放大查看。
 
-当前已开始实现，提供 `0.1.0-dev.1` 开发原型：DSH 工具、FreeCAD GUI 桥接、参数化支架、按版本修改孔径，以及聊天/右栏三维预览。完整首版范围仍按 PRD 分阶段推进。
+当前提供 `0.5.0` 开发版本，优先通过 DSH Desktop 官方插件管理器安装。支持参数化支架、模型附件导入、数值参数修改、实体圆柱切除、位移和网格缩放，原生固定/旋转关节装配，以及聊天/右栏三维预览、按固定版本导出、人工保存同步和恢复。自动任务在后台执行；明确人工接手才打开 FreeCAD 窗口。完整首版范围仍按 PRD 分阶段推进。
+
+版本号不随技术阶段跳升；同版构建通过安装包内容哈希区分。达到 [真实可用的发布标准](docs/release-policy.md) 后才发布 1.0。
+
+## 桌面端安装与试用
+
+在 DSH Desktop 打开 **插件 → 添加插件**，输入 `pnpm pack:dev` 输出的 `.tgz` 绝对路径，点击 **安装 → 立即启用**。本包声明兼容 DSH `0.2.2-rc.1` 和 `0.2.2-rc.5`；使用官方兼容性检查，不需要配置 MCP 或修改应用文件。缺少 FreeCAD 时，第一次建模会自动下载并校验受管版本。
+
+创建新对话后发送：
+
+> 请调用 freecad_create_bracket 创建宽 40 mm、深 30 mm、高 30 mm、厚 4 mm、孔径 5 mm 的 L 形支架，并展示模型。
+
+完整安装、启用、试用与卸载步骤见 [桌面端官方安装指南](docs/desktop-install.md)。安装与运行验证的具体范围见 [开发状态](docs/development-status.md)。
+
+模型统一从对话历史查找，输入框上方不再显示 FreeCAD 版本或任务汇总面板。点击历史模型卡的「在 FreeCAD 中编辑」，在独立窗口修改尺寸并保存后，新版本追加到对应的历史消息中；原模型卡保持原版本。未解决冲突的选择入口只出现在相关模型卡内。关闭 DSH 不会关闭已交接的编辑窗口，重新打开后会继续同步离线保存。
+
+## 项目文档
 
 - [产品需求文档](docs/prd.md)：已确认需求、设计默认值与验收方案。
 - [架构文档](docs/architecture.md)：接入证据、模块职责、版本与任务流程，以及技术验证计划。
 - [分阶段技术路线](docs/technical-roadmap.md)：具体技术选型、八个实施阶段、依赖顺序和完成标准。
 - [开发状态与验证](docs/development-status.md)：已经实现、实际验证和仍待完成的能力。
-- [安装到 DSH 与试用](docs/dev-run.md)：隔离开发环境、插件打包安装及实际 DSH Web 预览验证步骤。
+- [桌面端官方安装指南](docs/desktop-install.md)：通过 Desktop 自带插件管理器安装、启用与试用。
+- [桌面端验收记录](docs/desktop-acceptance.md)：真实 Agent 建模、聊天预览、放大预览及选孔引用修改的实测结果。
+- [0.5 原生装配](docs/assembly.md)：零件实例、关节、引用修改与依赖恢复的范围。
+- [版本与发布标准](docs/release-policy.md)：0.5 构建管理与 1.0 的真实验收门槛。
+- [附件导入与导出](docs/model-files.md)：文件格式、实际编辑能力、下载和验证边界。
+- [阶段 4 验证记录](docs/stage4-validation.md)：人工保存、并发版本、恢复和取消的历史验证与范围。
+- [对话历史中的模型](docs/history-preview.md)：dev.4 移除工作记录面板后的模型查找、保存同步和冲突入口。
+- [Web 开发环境验证](docs/dev-run.md)：隔离开发环境及 DSH Web 预览验证步骤。
 
 ## 本地开发
 
@@ -27,21 +50,36 @@ pnpm build
 ```sh
 pnpm setup:freecad
 pnpm test:integration
+pnpm test:stage5
+pnpm test:stage6
 pnpm exec tsdown --config tests/browser/tsdown.config.ts
 pnpm exec playwright test -c tests/browser/playwright.config.ts
 pnpm pack:dev
 ```
 
-集成测试实际启动 FreeCAD GUI，创建 5 mm 孔支架、改为 8 mm、从旧版另做 6 mm，核对保存重开、几何和历史文件。浏览器测试读取该真实模型，使用系统 Chrome 验证 WebGL 拾取。生成文件位于 `.test-output/`，安装包和模型数据均已排除版本控制。
+集成测试调用后台 FreeCAD，创建 5 mm 孔支架、改为 8 mm、从旧版另做 6 mm，核对保存重开、几何和历史文件。浏览器测试读取该真实模型，使用系统 Chrome 验证 WebGL 拾取。生成文件位于 `.test-output/`，安装包和模型数据均已排除版本控制。
+
+人工编辑测试会打开窗口，仅在方便时显式运行 `pnpm test:stage4`；自动回归使用 `pnpm exec tsx scripts/stage5-integration.ts --no-manual`，不会进入人工编辑阶段。
 
 ## 当前工具与边界
 
+- `freecad_files`：列出当前对话中用户附加或通过 `@路径` 引用的文件。
+- `freecad_formats`：检查本机实际可用的格式能力。
+- `freecad_import_model`：保存原始附件快照、导入为独立模型并预览。
+- `freecad_edit_model`：执行已检查适用性的参数、位移、实体切孔或网格缩放操作。
+- `freecad_export_model`：导出指定版本，亦可在模型卡点击「导出」下载。
+- `freecad_create_assembly`：从当前会话的固定零件版本创建自包含原生装配，支持固定和旋转关节。
+- `freecad_edit_assembly`：携带准确实例引用调整关节偏移，重新求解并发布新版本。
 - `freecad_status`：查询本机环境。
 - `freecad_create_bracket`：创建带可编辑参数的 L 支架。
 - `freecad_change_hole`：从精确版本修改安装孔孔径，可携带孔内壁引用。
 - `freecad_inspect`：读取指定版本的检查结果或列出当前会话版本。
+- `freecad_open_editor`：打开指定版本的独立人工编辑窗口，保存后自动同步。
+- `freecad_list_versions`：查询人工保存、当前版本、历史分支和冲突结果。
+- `freecad_jobs`：查询任务与人工编辑窗口状态。
+- `freecad_cancel_job`：取消当前会话的 Agent 或保存校验任务，不关闭人工窗口。
 
-当前建模操作限于上述支架；通用建模、附件导入/导出、人工保存同步、装配和工程图尚未实现。任务窗口可见，任务验证结束后会关闭；可复制生成的 FCStd 文件另行手动编辑，保留原版本文件不变，但人工接手与自动同步尚未接通。
+导入使用原生工程、实体/曲面、网格各自已有的能力，不重建缺失的参数历史。文件上限 128 MiB，支持本插件创建的自包含原生装配；任意第三方链接装配、外部依赖与嵌套装配暂不支持。通用任意 Python 建模和工程图仍待开发。只有原有支架操作启用最多两轮重算/重建修复；一般导入与编辑失败时报告检查结果，保留原件。后台任务不显示桌面窗口，后台平台不可用时报告错误，不自动弹窗；人工窗口由用户自行关闭。
 
 原生引用插入已接入。DSH 当前公开接口缺少按引用身份删除的方法，因此需要移除旧引用的 Ctrl 减选、空白清空或替换选择会明确提示先在输入框删除卡片，高亮与实际待发引用保持一致。完整交互仍待 [宿主引用接口补齐](packages/client/HOST-REFERENCE-API.md)。独立三维组件的这些手势已通过浏览器测试，不能将其等同于 DSH 草稿联动已全部完成。
 

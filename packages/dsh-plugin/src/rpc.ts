@@ -1,5 +1,9 @@
 import { clientRequestSchema, type ConnectionRpcHandler, type ConnectionRpcHandlerResult, type HostConnectionHandle } from '@deepseek-ai/dsh-client-connection';
-import type { EnvironmentStatus, ModelVersion, PreviewScene } from '../../contracts/src/index.js';
+import { createReadStream } from 'node:fs';
+import { stat } from 'node:fs/promises';
+import { Readable } from 'node:stream';
+import type { EnvironmentStatus, ExportModelInput, ModelCapabilities, ModelExport, ModelVersion, PreviewScene } from '../../contracts/src/index.js';
+import type { EditorRecord, JobRecord, ModelEvent } from '../../core/src/store.js';
 
 export interface FreeCadReadService {
   status(): EnvironmentStatus | Promise<EnvironmentStatus>;
@@ -8,19 +12,44 @@ export interface FreeCadReadService {
   getPreview(sessionId: string, versionId: string): PreviewScene | Promise<PreviewScene>;
 }
 
+export interface FreeCadWorkspaceService extends FreeCadReadService {
+  openEditor(sessionId: string, versionId: string): Promise<EditorRecord>;
+  listEditors(sessionId: string): EditorRecord[] | Promise<EditorRecord[]>;
+  listJobs(sessionId: string): JobRecord[] | Promise<JobRecord[]>;
+  listEvents(sessionId: string, afterSequence?: number): ModelEvent[] | Promise<ModelEvent[]>;
+  cancelJob(sessionId: string, jobId: string): unknown | Promise<unknown>;
+  selectCurrent(sessionId: string, versionId: string, expectedCurrentVersionId: string | null): ModelVersion | Promise<ModelVersion>;
+}
+
+export interface FreeCadExportService {
+  capabilities(signal?: AbortSignal): Promise<ModelCapabilities>;
+  exportModel(input: ExportModelInput): Promise<ModelExport>;
+  getExportFile(sessionId: string, exportId: string): Promise<{ path: string; fileName: string; mimeType: string }>;
+  getExportChunk(sessionId: string, exportId: string, offset: number): Promise<{
+    data: string; offset: number; total: number; eof: boolean; fileName: string; mimeType: string; sha256?: string;
+  }>;
+}
+
+export function exportDownloadUrl(sessionId: string, exportId: string): string {
+  return `/api/freecad/export-file?${new URLSearchParams({ sessionId, exportId })}`;
+}
+
 function failure(code: string, message: string): ConnectionRpcHandlerResult {
   return { ok: false, error: { code, message, details: {} } };
 }
 
 function readId(value: unknown, field: string): string {
-  if (typeof value !== 'string' || value.length === 0 || value.length > 256) {
+  if (typeof value !== 'string' || value.trim().length === 0 || value.length > 256) {
     throw new Error(`${field} must be a non-empty string of at most 256 characters.`);
   }
   return value;
 }
 
-/** Read-only endpoints. Connection owns authentication; only the local owner is admitted. */
-export function createReadHandler(service: FreeCadReadService): ConnectionRpcHandler {
+const endpoints = ['freecad/status', 'freecad/list', 'freecad/preview', 'freecad/editors', 'freecad/jobs',
+  'freecad/events', 'freecad/open-editor', 'freecad/cancel-job', 'freecad/select-current', 'freecad/formats', 'freecad/export', 'freecad/export-chunk'];
+
+/** Connection authenticates the peer; every operation also carries its exact session. */
+export function createReadHandler(service: FreeCadReadService & Partial<FreeCadWorkspaceService & FreeCadExportService>): ConnectionRpcHandler {
   return async (endpoint, payload, signal, peer) => {
     if (peer.principal.kind !== 'owner') return failure('FORBIDDEN', 'Only the local DSH owner can access FreeCAD models.');
     try {
@@ -32,25 +61,51 @@ export function createReadHandler(service: FreeCadReadService): ConnectionRpcHan
       let value: unknown;
       if (endpoint === 'freecad/status') {
         value = await service.status();
+      } else if (endpoint === 'freecad/formats' && service.capabilities) {
+        value = await service.capabilities(signal);
       } else if (endpoint === 'freecad/list') {
         value = await service.listVersions(readId(args.sessionId, 'sessionId'));
       } else if (endpoint === 'freecad/preview') {
         value = await service.getPreview(readId(args.sessionId, 'sessionId'), readId(args.versionId, 'versionId'));
+      } else if (endpoint === 'freecad/editors' && service.listEditors) {
+        value = await service.listEditors(readId(args.sessionId, 'sessionId'));
+      } else if (endpoint === 'freecad/jobs' && service.listJobs) {
+        value = await service.listJobs(readId(args.sessionId, 'sessionId'));
+      } else if (endpoint === 'freecad/events' && service.listEvents) {
+        const after = args.afterSequence ?? 0;
+        if (!Number.isSafeInteger(after) || Number(after) < 0) throw new Error('afterSequence must be a non-negative integer.');
+        value = await service.listEvents(readId(args.sessionId, 'sessionId'), Number(after));
+      } else if (endpoint === 'freecad/open-editor' && service.openEditor) {
+        value = await service.openEditor(readId(args.sessionId, 'sessionId'), readId(args.versionId, 'versionId'));
+      } else if (endpoint === 'freecad/cancel-job' && service.cancelJob) {
+        value = await service.cancelJob(readId(args.sessionId, 'sessionId'), readId(args.jobId, 'jobId'));
+      } else if (endpoint === 'freecad/select-current' && service.selectCurrent) {
+        // The client must explicitly submit the baseline it showed to the user.
+        // Missing or stale baselines cannot silently overwrite a newer choice.
+        const expected = args.expectedCurrentVersionId === null ? null : readId(args.expectedCurrentVersionId, 'expectedCurrentVersionId');
+        value = await service.selectCurrent(readId(args.sessionId, 'sessionId'), readId(args.versionId, 'versionId'), expected);
+      } else if (endpoint === 'freecad/export' && service.exportModel) {
+        const exported = await service.exportModel({ sessionId: readId(args.sessionId, 'sessionId'),
+          versionId: readId(args.versionId, 'versionId'), format: readId(args.format, 'format'), signal });
+        value = { ...exported, downloadUrl: exportDownloadUrl(exported.sessionId, exported.exportId) };
+      } else if (endpoint === 'freecad/export-chunk' && service.getExportChunk) {
+        if (!Number.isSafeInteger(args.offset) || Number(args.offset) < 0) throw new Error('offset must be a non-negative integer.');
+        value = await service.getExportChunk(readId(args.sessionId, 'sessionId'), readId(args.exportId, 'exportId'), Number(args.offset));
       } else {
         return failure('METHOD_NOT_FOUND', `Unknown FreeCAD endpoint: ${endpoint}`);
       }
       signal.throwIfAborted();
-      return { ok: true, value };
+      return { ok: true, value: value ?? null };
     } catch (error) {
       return failure(signal.aborted ? 'ABORTED' : 'FREECAD_REQUEST_FAILED', error instanceof Error ? error.message : 'FreeCAD request failed.');
     }
   };
 }
 
-/** Exact routes coexist with Typert's singleton /api interceptor. */
-export function installReadRoutes(connection: HostConnectionHandle, service: FreeCadReadService): void {
+/** Exact routes coexist with Typert's singleton /api interceptor. All use RPC POST envelopes. */
+export function installReadRoutes(connection: HostConnectionHandle, service: FreeCadReadService & Partial<FreeCadWorkspaceService & FreeCadExportService>): void {
   const handler = createReadHandler(service);
-  for (const endpoint of ['freecad/status', 'freecad/list', 'freecad/preview']) {
+  for (const endpoint of endpoints) {
     connection.fetch.register({
       path: `/api/${endpoint}`, methods: ['POST'], requestBody: 'buffered',
       async fetch(request) {
@@ -63,6 +118,29 @@ export function installReadRoutes(connection: HostConnectionHandle, service: Fre
         // HostConnection's exact-route dispatcher admits owner peers only.
         const result = await handler(endpoint, envelope.data.payload, request.signal, connection.browserPeer);
         return Response.json({ type: 'server-response', rpcId: envelope.data.rpcId, result });
+      },
+    });
+  }
+  if (service.getExportFile) {
+    connection.fetch.register({
+      path: '/api/freecad/export-file', methods: ['GET'], requestBody: 'buffered',
+      async fetch(request) {
+        try {
+          const params = new URL(request.url).searchParams;
+          const file = await service.getExportFile!(readId(params.get('sessionId'), 'sessionId'), readId(params.get('exportId'), 'exportId'));
+          request.signal.throwIfAborted();
+          const info = await stat(file.path);
+          const stream = Readable.toWeb(createReadStream(file.path, { signal: request.signal }));
+          return new Response(stream as ReadableStream<Uint8Array>, { headers: {
+            'Content-Type': file.mimeType,
+            'Content-Length': String(info.size),
+            'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(file.fileName).replace(/['()*]/g, char => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)}`,
+            'Cache-Control': 'private, no-store',
+            'X-Content-Type-Options': 'nosniff',
+          } });
+        } catch (error) {
+          return Response.json({ error: error instanceof Error ? error.message : 'Export file is not available.' }, { status: 404 });
+        }
       },
     });
   }

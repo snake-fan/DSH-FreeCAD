@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import type { GeometryReference, PreviewScene } from '../../contracts/src/index.js';
+import { CadIcon, useCadStyles } from './ui.js';
 import { geometryReference, nextSelection, referenceKey, type SelectionMode } from './selection.js';
 
 export interface ModelViewerProps {
@@ -21,6 +22,7 @@ interface PickItem {
 
 /** CAD identity is supplied by the version's pick map, never inferred from screen pixels. */
 export function ModelViewer({ scene, selection, onSelectionChange, height = 300, selectionRemovalAvailable = true }: ModelViewerProps) {
+  useCadStyles();
   const host = useRef<HTMLDivElement>(null);
   const latest = useRef({ selection, onSelectionChange });
   const modeRef = useRef<SelectionMode>('face');
@@ -38,14 +40,14 @@ export function ModelViewer({ scene, selection, onSelectionChange, height = 300,
     if (!container) return;
     let renderer: THREE.WebGLRenderer;
     try {
-      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: false });
+      renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     } catch {
       setError('无法建立三维预览。请检查客户端是否启用了 WebGL。');
       return;
     }
     setError(null);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
-    renderer.setClearColor(0xf1f4f7);
+    renderer.setClearColor(0x000000, 0);
     const canvas = renderer.domElement;
     canvas.setAttribute('aria-label', '三维模型预览。拖动旋转，滚轮缩放，右键拖动平移，点击选择几何。');
     canvas.style.display = 'block';
@@ -83,19 +85,25 @@ export function ModelViewer({ scene, selection, onSelectionChange, height = 300,
     const picks: PickItem[] = [];
     for (const mesh of scene.meshes) {
       const positions = new THREE.Float32BufferAttribute(mesh.positions, 3);
-      for (const face of mesh.faces) {
+      // Mesh files carry triangles but no CAD topology. Render the complete
+      // object without inventing Face IDs that cannot be resolved by FreeCAD.
+      const surfaces = mesh.geometryKind === 'mesh'
+        ? [{ elementKey: mesh.objectId, start: 0, count: mesh.indices.length / 3 }]
+        : mesh.faces;
+      for (const face of surfaces) {
         const geometry = new THREE.BufferGeometry();
         geometry.setAttribute('position', positions);
         geometry.setIndex(mesh.indices.slice(face.start * 3, (face.start + face.count) * 3));
         geometry.computeVertexNormals();
         const baseColor = new THREE.Color(mesh.color ?? '#a2b9ce');
-        const material = new THREE.MeshStandardMaterial({ color: baseColor, roughness: 0.65, metalness: 0.12, side: THREE.DoubleSide });
+        const material = new THREE.MeshStandardMaterial({ color: baseColor, roughness: 0.65, metalness: 0.12,
+          side: THREE.DoubleSide, flatShading: mesh.geometryKind === 'mesh' });
         const object = new THREE.Mesh(geometry, material);
         object.userData.reference = geometryReference(scene, mesh, 'face', face.elementKey);
         world.add(object);
         picks.push({ object, reference: object.userData.reference as GeometryReference, baseColor });
       }
-      for (const edge of mesh.edges) {
+      for (const edge of mesh.geometryKind === 'mesh' ? [] : mesh.edges) {
         const geometry = new THREE.BufferGeometry().setFromPoints(edge.points.map((point) => new THREE.Vector3(...point)));
         const baseColor = new THREE.Color('#465569');
         const material = new THREE.LineBasicMaterial({ color: baseColor });
@@ -137,10 +145,11 @@ export function ModelViewer({ scene, selection, onSelectionChange, height = 300,
       const activeMode = modeRef.current;
       // Keep the edge picking target about six pixels across at the current camera distance.
       raycaster.params.Line = { threshold: camera.position.distanceTo(controls.target) * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) * 12 / rect.height };
-      const candidates = picks.filter((pick) => activeMode === 'edge' ? pick.reference.elementType === 'edge' : pick.reference.elementType === 'face');
+      const candidates = picks.filter((pick) => pick.reference.elementType === 'object'
+        || (activeMode === 'edge' ? pick.reference.elementType === 'edge' : pick.reference.elementType === 'face'));
       let intersection: THREE.Intersection | undefined = raycaster.intersectObjects(candidates.map((pick) => pick.object), false)[0];
       if (intersection && activeMode === 'edge') {
-        const surface = raycaster.intersectObjects(picks.filter((pick) => pick.reference.elementType === 'face').map((pick) => pick.object), false)[0];
+        const surface = raycaster.intersectObjects(picks.filter((pick) => pick.object instanceof THREE.Mesh).map((pick) => pick.object), false)[0];
         if (surface && intersection.distance > surface.distance + raycaster.params.Line.threshold) intersection = undefined;
       }
       let hit = intersection ? { ...intersection.object.userData.reference as GeometryReference } : null;
@@ -196,16 +205,24 @@ export function ModelViewer({ scene, selection, onSelectionChange, height = 300,
     };
   }, [scene]);
 
-  return <div style={{ border: '1px solid #8996a333', borderRadius: 10, overflow: 'hidden' }}>
-    <div style={{ display: 'flex', gap: 6, alignItems: 'center', padding: '8px 10px', flexWrap: 'wrap', fontSize: 12 }}>
-      <span>选择</span>
-      {([['object', '零件'], ['face', '面'], ['edge', '边']] as const).map(([value, label]) =>
-        <button type="button" key={value} aria-pressed={mode === value} onClick={() => setMode(value)} style={{ padding: '3px 9px', border: '1px solid #8996a355', borderRadius: 5, background: mode === value ? '#cadff4' : 'transparent', color: mode === value ? '#183752' : 'inherit', cursor: 'pointer' }}>{label}</button>)}
-      <button type="button" onClick={() => resetView.current()} style={{ marginLeft: 'auto', cursor: 'pointer' }}>适合视图</button>
-      <span style={{ opacity: 0.7 }}>单位：mm</span>
+  return <div className="fc-ui fc-viewer">
+    <div className="fc-toolbar">
+      <span className="fc-toolbar-label">选择</span>
+      <div className="fc-segments" role="group" aria-label="几何选择模式">
+        {([['object', '零件', 'cube'], ['face', '面', 'face'], ['edge', '边', 'edge']] as const).map(([value, label, icon]) =>
+          <button className="fc-segment" type="button" key={value} aria-pressed={mode === value} onClick={() => setMode(value)}><CadIcon name={icon} size={14} />{label}</button>)}
+      </div>
+      <div className="fc-toolbar-end">
+        <button className="fc-button fc-button--quiet" type="button" onClick={() => resetView.current()}><CadIcon name="fit" size={15} />适合视图</button>
+        <span className="fc-unit" title="单位：毫米">mm</span>
+      </div>
     </div>
-    {error && <p role="alert" style={{ padding: 16 }}>{error}</p>}
-    <div ref={host} style={{ width: '100%', height: error ? 0 : height, overflow: 'hidden' }} />
-    <div style={{ padding: '6px 10px', fontSize: 11, opacity: 0.7 }}>拖动旋转 · 滚轮缩放 · 右键拖动平移 · Shift 加选 · {selectionRemovalAvailable ? 'Ctrl 减选' : '在输入框删除引用可取消选择'}</div>
+    {error && <div role="alert" className="fc-state fc-state--error"><CadIcon name="alert" size={26} /><p>{error}</p></div>}
+    <div className="fc-canvas" ref={host} style={{ height: error ? 0 : height }} />
+    {scene.meshes.some(mesh => mesh.geometryKind === 'mesh') && <div className="fc-mesh-note"><CadIcon name="info" size={13} /><span>网格模型仅支持选择整个对象；不提供 CAD 面或边引用。</span></div>}
+    <div className="fc-hints">
+      <span className="fc-gesture"><span>拖动旋转</span><span>滚轮缩放</span><span>右键平移</span></span>
+      <span className="fc-hints-secondary"><kbd>Shift</kbd> 加选 · {selectionRemovalAvailable ? <><kbd>Ctrl</kbd> 减选</> : '在输入框删除引用可取消选择'}</span>
+    </div>
   </div>;
 }

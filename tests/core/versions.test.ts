@@ -84,6 +84,7 @@ class FixtureCad {
             break;
           case 'close_document': parameters = null; result = { closed: true }; break;
           case 'inspect': result = inspect(active()); break;
+          case 'recompute_document': result = inspect(active()); break;
           case 'preview': result = preview(active(), String(args.modelId), String(args.versionId)); break;
           default: throw new Error(`Unexpected fixture CAD method ${method}`);
         }
@@ -199,7 +200,7 @@ test('in-flight cancellation waits for CAD cleanup and never publishes its parti
     });
   };
   const task = f.service.changeHole({ sessionId: 'chat', versionId: original.versionId, diameter: 8, signal: controller.signal });
-  const rejection = assert.rejects(task, /cancelled/);
+  const rejection = assert.rejects(task, /cancelled|aborted/);
   await reached;
   controller.abort();
   await rejection;
@@ -219,7 +220,7 @@ test('saved model identities, current pointer and previews survive reopening the
   assert.deepEqual(await f.service.listVersions('chat'), before);
   assert.equal((await f.service.getVersion('chat', modified.versionId)).isCurrent, true);
   assert.equal((await f.service.getPreview('chat', original.versionId)).versionId, original.versionId);
-  assert.equal((await f.service.getVersion('chat', original.versionId)).inspection.parameters.holeDiameter, 5);
+  assert.equal((await f.service.getVersion('chat', original.versionId)).inspection.parameters?.holeDiameter, 5);
 });
 
 test('source integrity failure cannot be used as a base for a new version', async (t) => {

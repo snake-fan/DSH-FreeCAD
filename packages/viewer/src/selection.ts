@@ -22,17 +22,19 @@ export function nextSelection(
 }
 
 export function geometryReference(scene: PreviewScene, mesh: PreviewMesh, mode: SelectionMode, elementKey: string): GeometryReference {
+  const objectOnly = mesh.geometryKind === 'mesh';
   return {
     modelId: scene.modelId,
     versionId: scene.versionId,
     objectId: mesh.objectId,
     ...(mesh.instancePath ? { instancePath: mesh.instancePath } : {}),
-    elementType: mode,
-    elementKey,
+    elementType: objectOnly ? 'object' : mode,
+    elementKey: objectOnly || mode === 'object' ? mesh.objectId : elementKey,
   };
 }
 
 export function faceAtTriangle(mesh: PreviewMesh, triangleIndex: number): string | undefined {
+  if (mesh.geometryKind === 'mesh') return undefined;
   return mesh.faces.find((face) => triangleIndex >= face.start && triangleIndex < face.start + face.count)?.elementKey;
 }
 

@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import type { GeometryReference, PreviewScene } from '../../packages/contracts/src/index.js';
 import { ModelViewer } from '../../packages/viewer/src/ModelViewer.js';
 import { validatePreview } from '../../packages/client/src/preview.js';
+import { CardAppearance } from './CardAppearance.js';
 
 function Harness() {
   const [scene, setScene] = useState<PreviewScene | null>(null);
@@ -10,7 +11,9 @@ function Harness() {
   const [mounted, setMounted] = useState(true);
   const [failure, setFailure] = useState<string | null>(null);
   useEffect(() => {
-    void fetch('/preview.json').then(async (response) => {
+    const query = new URLSearchParams(window.location.search);
+    const resource = query.has('nativeAssembly') ? '/native-assembly-preview.json' : query.has('assembly') ? '/assembly-preview.json' : query.has('mesh') ? '/mesh-preview.json' : '/preview.json';
+    void fetch(resource).then(async (response) => {
       if (!response.ok) throw new Error(await response.text());
       const value = await response.json() as PreviewScene;
       setScene(validatePreview(value, value.versionId));
@@ -29,4 +32,4 @@ function Harness() {
   </main>;
 }
 
-createRoot(document.getElementById('root')!).render(<Harness />);
+createRoot(document.getElementById('root')!).render(new URLSearchParams(window.location.search).has('card') ? <CardAppearance /> : <Harness />);

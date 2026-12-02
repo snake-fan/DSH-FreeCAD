@@ -5,9 +5,12 @@ parameters survive saving and reopening without this module installed.
 """
 
 import math
+import os
 from pathlib import Path
 
 from .protocol import RpcError, job_path, positive_number
+from .document import DocumentOperations, validate_native_archive
+from .assembly import AssemblyOperations, open_document
 
 DEFAULT_PARAMETERS = {"width": 40.0, "depth": 30.0, "height": 30.0, "thickness": 4.0, "holeDiameter": 5.0}
 PARAMETER_PROPERTIES = {"width": "Width", "depth": "Depth", "height": "Height", "thickness": "Thickness", "holeDiameter": "HoleDiameter"}
@@ -31,7 +34,7 @@ def bounds(shape):
     return {"min": [float(box.XMin), float(box.YMin), float(box.ZMin)], "max": [float(box.XMax), float(box.YMax), float(box.ZMax)]}
 
 
-class ModelController:
+class ModelController(AssemblyOperations, DocumentOperations):
     def __init__(self, root):
         import FreeCAD as App
         import FreeCADGui as Gui
@@ -82,6 +85,8 @@ class ModelController:
         return sketch
 
     def _show(self):
+        if os.environ.get("DSH_FREECAD_MODE") != "manual":
+            return
         document = self._require()
         self.App.setActiveDocument(document.Name)
         gui_document = self.Gui.getDocument(document.Name)
@@ -94,7 +99,7 @@ class ModelController:
         output = job_path(self.root, params.get("outputPath", "model.FCStd"))
         if self.document is not None:
             raise RpcError(-32012, "A model is already open in this task; use a new task for creation")
-        document = self.App.newDocument("DSHBracket")
+        document = self.App.newDocument("DSHBracket", hidden=os.environ.get("DSH_FREECAD_MODE") != "manual")
         self.document = document
         document.Label = "Parametric mounting bracket"
         document.openTransaction("Create DSH mounting bracket")
@@ -140,7 +145,8 @@ class ModelController:
                 feature.Visibility = False
             body.Visibility = True
             pocket.Visibility = True
-            pocket.ViewObject.ShapeColor = (0.46, 0.65, 0.86)
+            if pocket.ViewObject is not None:
+                pocket.ViewObject.ShapeColor = (0.46, 0.65, 0.86)
             self._assert_valid()
             document.commitTransaction()
         except Exception:
@@ -156,11 +162,11 @@ class ModelController:
         path = job_path(self.root, params.get("path"), must_exist=True)
         if self.document is not None:
             raise RpcError(-32012, "A model is already open in this task")
-        document = self.App.openDocument(str(path))
+        validate_native_archive(path)
+        document = open_document(self.App, path, hidden=os.environ.get("DSH_FREECAD_MODE") != "manual")
         self.document = document
         try:
-            self._parameters()
-            document.recompute()
+            self._recompute_document()
             self._assert_valid()
         except Exception:
             self.App.closeDocument(document.Name)
@@ -171,6 +177,8 @@ class ModelController:
 
     def set_hole_diameter(self, params):
         document = self._require()
+        if self._is_generic():
+            raise RpcError(-32011, "Use the inspected editable properties for imported or generally edited documents")
         values = self._parameters()
         values["holeDiameter"] = positive_number(params.get("diameter"), "diameter")
         validate_parameters(values)
@@ -190,7 +198,7 @@ class ModelController:
         document = self._require()
         self._assert_valid()
         path.parent.mkdir(parents=True, exist_ok=True)
-        document.recompute()
+        self._recompute_document()
         document.saveAs(str(path))
         if not path.is_file() or path.stat().st_size == 0:
             raise RpcError(-32013, "FreeCAD did not produce a saved document")
@@ -213,6 +221,20 @@ class ModelController:
             raise RpcError(-32015, "Model geometry validation failed", {"checks": failed})
 
     def inspect(self):
+        if self._assembly_root() is not None:
+            return self.inspect_assembly()
+        if self._is_generic():
+            return self.inspect_document()
+        report = self._inspect_bracket()
+        document_report = self.inspect_document()
+        report["kind"] = "bracket"
+        report["objects"] = document_report["objects"]
+        report["editableProperties"] = document_report["editableProperties"]
+        report["capabilities"] = document_report["capabilities"]
+        report["checks"].extend(document_report["checks"])
+        return report
+
+    def _inspect_bracket(self):
         document = self._require()
         values = self._parameters()
         feature, shape = self._shape()
@@ -240,6 +262,8 @@ class ModelController:
                 "geometry": {"valid": bool(shape.isValid()), "solidCount": len(shape.Solids), "volume": volume, "bounds": actual_bounds, "holeDiameter": measured, "cylinderFaces": cylinders}, "checks": checks}
 
     def preview(self, params):
+        if self._is_generic():
+            return self.preview_document(params)
         for key in ("modelId", "versionId"):
             if not isinstance(params.get(key), str) or not params[key]:
                 raise RpcError(-32602, key + " is required for version-bound previews")

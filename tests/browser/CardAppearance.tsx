@@ -1,0 +1,28 @@
+import { useEffect, useState, type ComponentProps } from 'react';
+import { ModelCard } from '../../packages/client/src/index.js';
+import { WorkspaceState } from '../../packages/client/src/workspace.js';
+import type { ModelVersion, PreviewScene } from '../../packages/contracts/src/index.js';
+
+/** Real CAD data, isolated UI fixture: no Host, modeling process or download. */
+export function CardAppearance() {
+  const [props, setProps] = useState<ComponentProps<typeof ModelCard> | null>(null);
+  useEffect(() => {
+    let workspace: WorkspaceState | undefined;
+    let disposed = false;
+    const nativeAssembly = new URLSearchParams(window.location.search).has('nativeAssembly');
+    void Promise.all([fetch(nativeAssembly ? '/native-assembly-version.json' : '/model-version.json').then(r => r.json()), fetch(nativeAssembly ? '/native-assembly-preview.json' : '/preview.json').then(r => r.json())]).then(([version, scene]: [ModelVersion, PreviewScene]) => {
+      if (disposed) return;
+      version = { ...version, inspection: { ...version.inspection, capabilities: { operations: [], exportFormats: ['fcstd', 'step', 'stl'] } } };
+      workspace = new WorkspaceState(version.sessionId, async endpoint => endpoint === 'freecad/list' ? [version] : []);
+      const input = { phase: 'plain', draftRev: 0, occurrences: [] };
+      setProps({ model: { versionId: version.versionId, title: version.title },
+        cad: { id: version.sessionId, workspace, preview: async () => scene, open: () => {}, edit: async () => {}, select: async () => {},
+          formats: async () => ({ importFormats: [], exportFormats: ['fcstd', 'step', 'stl'], operations: [] }), export: async () => {}, insert: () => false },
+        useInput: ((selector: (value: unknown) => unknown) => selector(input)) as ComponentProps<typeof ModelCard>['useInput'],
+        inputActions: { captureInsertion: () => ({ start: 0, end: 0 }), persistDraft: () => {} } as unknown as ComponentProps<typeof ModelCard>['inputActions'],
+      });
+    });
+    return () => { disposed = true; workspace?.dispose(); };
+  }, []);
+  return <main style={{ width: 'min(720px, calc(100% - 32px))', margin: '36px auto', fontFamily: 'system-ui' }}>{props && <ModelCard {...props} />}</main>;
+}

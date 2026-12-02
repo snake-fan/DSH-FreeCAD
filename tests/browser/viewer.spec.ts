@@ -105,3 +105,34 @@ test('real FreeCAD preview renders and preserves geometric identity through gest
   await expect(page.locator('canvas')).toHaveCount(1);
   expect(errors).toEqual([]);
 });
+
+test('imported STL renders without CAD faces and selects only complete mesh objects', async ({ page, request }) => {
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const response = await request.get('/mesh-preview.json');
+  expect(response.ok(), 'Run scripts/stage5-integration.ts with real FreeCAD first').toBeTruthy();
+  const scene = await response.json() as PreviewScene;
+  expect(scene.meshes.every(mesh => mesh.geometryKind === 'mesh' && mesh.faces.length === 0 && mesh.edges.length === 0)).toBeTruthy();
+  await page.goto('/?mesh');
+  await expect(page.locator('canvas')).toHaveCount(1);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.getByText('网格模型仅支持选择整个对象；不提供 CAD 面或边引用。')).toBeVisible();
+  for (const mode of ['面', '边', '零件']) {
+    await page.getByRole('button', { name: mode, exact: true }).click();
+    const picked = await findVisiblePick(page);
+    expect(picked.reference.elementType).toBe('object');
+    expect(picked.reference.elementKey).toBe(picked.reference.objectId);
+    expect(picked.reference.versionId).toBe(scene.versionId);
+    expect(scene.meshes.some(mesh => mesh.objectId === picked.reference.objectId)).toBeTruthy();
+    await page.keyboard.down('Shift');
+    await page.mouse.click(picked.point.x, picked.point.y);
+    await page.keyboard.up('Shift');
+    expect((await readSelection(page)).length).toBe(1);
+    await page.keyboard.down('Control');
+    await page.mouse.click(picked.point.x, picked.point.y);
+    await page.keyboard.up('Control');
+    expect(await readSelection(page)).toEqual([]);
+  }
+  await page.screenshot({ path: '.test-output/browser-results/imported-mesh-preview.png', fullPage: true });
+  expect(errors).toEqual([]);
+});

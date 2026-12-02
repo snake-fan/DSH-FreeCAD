@@ -56,7 +56,7 @@ def positive_number(value, name, maximum=10000.0):
     return value
 
 
-def job_path(root, value, must_exist=False):
+def job_path(root, value, must_exist=False, extensions=None):
     if not isinstance(value, str) or not value:
         raise RpcError(-32602, "A file path is required")
     root = Path(root).resolve()
@@ -70,8 +70,9 @@ def job_path(root, value, must_exist=False):
         raise RpcError(-32602, "File paths must stay inside the task directory")
     if path == root:
         raise RpcError(-32602, "Expected a file, not the task directory")
-    if path.suffix.lower() != ".fcstd":
-        raise RpcError(-32602, "Only FCStd task documents are accepted")
+    allowed = {".fcstd"} if extensions is None else {"." + item.lower().lstrip(".") for item in extensions}
+    if path.suffix.lower() not in allowed:
+        raise RpcError(-32602, "Unsupported task file extension: " + path.suffix)
     if must_exist and not path.is_file():
         raise RpcError(-32602, "The task document does not exist")
     return path

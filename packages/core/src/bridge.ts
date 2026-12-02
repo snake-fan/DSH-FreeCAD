@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { constants, createWriteStream } from 'node:fs';
-import { access, mkdir, readFile, stat } from 'node:fs/promises';
+import { access, mkdir, open, readFile, stat, rm, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { createConnection, type Socket } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -9,6 +9,8 @@ import { setTimeout as delay } from 'node:timers/promises';
 export interface Bridge {
   call<T>(method: string, params?: Record<string, unknown>): Promise<T>;
   close(): Promise<void>;
+  /** Relinquish a manual editor without saving, closing, or terminating it. */
+  detach?(): Promise<void>;
 }
 
 export interface LaunchOptions {
@@ -16,6 +18,7 @@ export interface LaunchOptions {
   bridgeDir: string;
   jobDir: string;
   signal?: AbortSignal;
+  mode?: 'task' | 'manual';
 }
 
 export class BridgeRpcError extends Error {
@@ -53,22 +56,44 @@ export async function launchBridge(options: LaunchOptions): Promise<Bridge> {
   await mkdir(options.jobDir, { recursive: true });
   const token = randomBytes(32).toString('hex');
   const portFile = join(options.jobDir, 'bridge-port.json');
-  const log = createWriteStream(join(options.jobDir, 'freecad.log'), { flags: 'a' });
+  const manual = options.mode === 'manual';
+  await rm(portFile, { force: true });
+  // Workers keep FreeCAD's Qt/Python APIs without creating native desktop
+  // windows. Never fall back to a visible worker if the offscreen plugin fails.
+  // Only an explicit manual handoff may use the native windowing platform.
+  const environment: NodeJS.ProcessEnv = { ...process.env, DSH_FREECAD_TOKEN: token, DSH_FREECAD_JOB_DIR: options.jobDir,
+    DSH_FREECAD_PORT_FILE: portFile, DSH_FREECAD_PYTHON_PATH: options.bridgeDir, DSH_FREECAD_MODE: manual ? 'manual' : 'task' };
+  if (manual) {
+    if (environment.QT_QPA_PLATFORM === 'offscreen' || environment.QT_QPA_PLATFORM === 'minimal') delete environment.QT_QPA_PLATFORM;
+  } else {
+    environment.QT_QPA_PLATFORM = 'offscreen';
+    environment.QT_OPENGL = 'software';
+    // Disable the Start page before Qt initializes it: its welcome viewport
+    // otherwise asks an offscreen platform for an unsupported OpenGL context.
+    await writeFile(join(options.jobDir, 'user.cfg'), `<?xml version="1.0"?><FCParameters><FCParamGroup Name="Root"><FCParamGroup Name="BaseApp"><FCParamGroup Name="Preferences"><FCParamGroup Name="General"><FCText Name="AutoloadModule">PartWorkbench</FCText><FCBool Name="ShowSplashScreen" Value="0"/></FCParamGroup><FCParamGroup Name="Mod"><FCParamGroup Name="Start"><FCBool Name="ShowOnStartup" Value="0"/><FCBool Name="Migration2024Complete" Value="1"/></FCParamGroup></FCParamGroup></FCParamGroup></FCParamGroup></FCParamGroup></FCParameters>`, { mode: 0o600 });
+  }
+  // Manual editors must not depend on Host-owned stdout/stderr pipes. Their
+  // inherited descriptors remain valid after the parent exits.
+  const manualLog = manual ? await open(join(options.jobDir, 'freecad.log'), 'a', 0o600) : undefined;
+  const log = manual ? undefined : createWriteStream(join(options.jobDir, 'freecad.log'), { flags: 'a', mode: 0o600 });
   const child = spawn(options.executable, [
+    ...(!manual ? ['--hidden'] : []),
     '--user-cfg', join(options.jobDir, 'user.cfg'),
     '--system-cfg', join(options.jobDir, 'system.cfg'),
     join(options.bridgeDir, 'startup.FCMacro'),
   ], {
     cwd: options.jobDir,
-    env: { ...process.env, DSH_FREECAD_TOKEN: token, DSH_FREECAD_JOB_DIR: options.jobDir,
-      DSH_FREECAD_PORT_FILE: portFile, DSH_FREECAD_PYTHON_PATH: options.bridgeDir },
-    stdio: ['ignore', 'pipe', 'pipe'],
-    windowsHide: false,
+    env: environment,
+    stdio: manualLog ? ['ignore', manualLog.fd, manualLog.fd] : ['ignore', 'pipe', 'pipe'],
+    detached: manual,
+    windowsHide: !manual,
   });
-  child.stdout?.pipe(log, { end: false });
-  child.stderr?.pipe(log, { end: false });
+  if (log) {
+    child.stdout?.pipe(log, { end: false });
+    child.stderr?.pipe(log, { end: false });
+  }
   let loggingError: Error | undefined;
-  log.on('error', error => {
+  log?.on('error', error => {
     loggingError = error;
     // A log failure is a task failure; never let an unhandled stream error crash DSH.
     if (child.exitCode === null && child.signalCode === null) child.kill();
@@ -78,6 +103,7 @@ export async function launchBridge(options: LaunchOptions): Promise<Bridge> {
   const stop = () => { if (child.exitCode === null) child.kill(); };
   options.signal?.addEventListener('abort', stop, { once: true });
   try {
+    await manualLog?.close();
     const deadline = Date.now() + 90_000;
     let port = 0;
     while (!port) {
@@ -99,6 +125,7 @@ export async function launchBridge(options: LaunchOptions): Promise<Bridge> {
     }
     const rpc = await connectRpc(port, token, child, options.signal);
     await rpc.call('hello');
+    let detached = false;
     return {
       call: async <T>(method: string, params?: Record<string, unknown>) => {
         if (loggingError) throw loggingError;
@@ -106,15 +133,29 @@ export async function launchBridge(options: LaunchOptions): Promise<Bridge> {
         catch (error) { throw loggingError ?? error; }
       },
       close: async () => {
+        if (detached) return;
         options.signal?.removeEventListener('abort', stop);
         await rpc.close();
-        log.end();
+        log?.end();
+      },
+      detach: async () => {
+        if (detached) return;
+        if (!manual) throw new Error('Only a manual editor can be detached');
+        // Remove cancellation ownership before relinquishing the RPC socket.
+        options.signal?.removeEventListener('abort', stop);
+        await rpc.detach!();
+        detached = true;
+        child.unref();
       },
     };
   } catch (error) {
     options.signal?.removeEventListener('abort', stop);
+    await delay(50);
+    const processResult = child.exitCode !== null || child.signalCode !== null ? ` (process exited ${child.exitCode ?? child.signalCode})` : '';
     await terminateChild(child);
-    log.end();
+    await manualLog?.close().catch(() => undefined);
+    log?.end();
+    if (processResult && error instanceof Error && !(error as NodeJS.ErrnoException).code) error.message += processResult;
     throw error;
   }
 }
@@ -128,6 +169,7 @@ export async function connectRpc(port: number, token: string, child?: ChildProce
   let nextId = 1;
   let buffer = '';
   let closed = false;
+  let detached = false;
   const pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>();
   const failAll = (error: Error) => {
     for (const call of pending.values()) { clearTimeout(call.timer); call.reject(error); }
@@ -167,12 +209,22 @@ export async function connectRpc(port: number, token: string, child?: ChildProce
   return {
     call,
     close: async () => {
+      if (detached) return;
       signal?.removeEventListener('abort', abort);
       if (!closed && !signal?.aborted) {
         await Promise.race([call('shutdown').catch(() => undefined), delay(500)]);
       }
       closed = true; socket.destroy(); failAll(new Error('FreeCAD bridge closed'));
       if (child) await terminateChild(child);
+    },
+    detach: async () => {
+      if (detached) return;
+      detached = true;
+      signal?.removeEventListener('abort', abort);
+      closed = true;
+      socket.destroy();
+      failAll(new Error('FreeCAD bridge detached'));
+      child?.unref();
     },
   };
 }
