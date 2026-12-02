@@ -2,7 +2,7 @@
 
 面向 DeepSeek Harness 的 FreeCAD 建模插件。通过对话和模型引用完成零件、装配与工程图工作，在会话中直接预览，并可在右侧面板放大查看。
 
-当前提供 `0.5.0` 开发版本，优先通过 DSH Desktop 官方插件管理器安装。支持参数化支架、模型附件导入、数值参数修改、实体圆柱切除、位移和网格缩放，原生固定/旋转关节装配、绑定固定源版本的 TechDraw 三视图与尺寸标注，以及聊天/右栏三维预览和二维图纸、按固定版本导出、人工保存同步和恢复。自动任务在后台执行；明确人工接手才打开 FreeCAD 窗口。完整首版范围仍按 PRD 分阶段推进。
+当前提供 `0.5.0` 开发版本，优先通过 DSH Desktop 官方插件管理器安装。支持参数化支架、矩形／圆形草图与拉伸／切除组合建模、追加特征及原生圆角／倒角、模型附件导入、数值参数修改、实体圆柱切除、位移和网格缩放，原生固定/旋转关节装配、绑定固定源版本的 TechDraw 三视图与尺寸标注，以及聊天/右栏三维预览和二维图纸、按固定版本导出、人工保存同步和恢复。自动任务在后台执行；明确人工接手才打开 FreeCAD 窗口。完整首版范围仍按 PRD 分阶段推进。
 
 版本号不随技术阶段跳升；同版构建通过安装包内容哈希区分。达到 [真实可用的发布标准](docs/release-policy.md) 后才发布 1.0。
 
@@ -26,6 +26,7 @@
 - [开发状态与验证](docs/development-status.md)：已经实现、实际验证和仍待完成的能力。
 - [桌面端官方安装指南](docs/desktop-install.md)：通过 Desktop 自带插件管理器安装、启用与试用。
 - [桌面端验收记录](docs/desktop-acceptance.md)：真实 Agent 建模、聊天预览、放大预览及选孔引用修改的实测结果。
+- [0.5 参数化零件](docs/parametric-parts.md)：底板、带盖外壳、参数联动、连续添加特征与按边圆角／倒角。
 - [0.5 原生装配](docs/assembly.md)：零件实例、关节、引用修改与依赖恢复的范围。
 - [0.5 工程图](docs/drawings.md)：原生三视图、真实尺寸、固定来源版本、SVG 与 FCStd 导出。
 - [版本与发布标准](docs/release-policy.md)：0.5 构建管理与 1.0 的真实验收门槛。
@@ -54,6 +55,7 @@ pnpm test:integration
 pnpm test:stage5
 pnpm test:stage6
 pnpm test:stage7
+pnpm test:parts
 pnpm exec tsdown --config tests/browser/tsdown.config.ts
 pnpm exec playwright test -c tests/browser/playwright.config.ts
 pnpm pack:dev
@@ -68,7 +70,8 @@ pnpm pack:dev
 - `freecad_files`：列出当前对话中用户附加或通过 `@路径` 引用的文件。
 - `freecad_formats`：检查本机实际可用的格式能力。
 - `freecad_import_model`：保存原始附件快照、导入为独立模型并预览。
-- `freecad_edit_model`：执行已检查适用性的参数、位移、实体切孔或网格缩放操作。
+- `freecad_create_part`：组合命名尺寸、矩形／圆形草图与原生拉伸／切除，创建可编辑的单体或多实体零件。
+- `freecad_edit_model`：按适用性修改参数、追加草图特征、圆角／倒角、位移、实体切孔或网格缩放。
 - `freecad_export_model`：导出指定版本，亦可在模型卡点击「导出」下载。
 - `freecad_create_assembly`：从当前会话的固定零件版本创建自包含原生装配，支持固定和旋转关节。
 - `freecad_edit_assembly`：携带准确实例引用调整关节偏移，重新求解并发布新版本。

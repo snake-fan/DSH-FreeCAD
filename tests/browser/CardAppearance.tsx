@@ -11,15 +11,23 @@ export function CardAppearance() {
     let workspace: WorkspaceState | undefined;
     let drawings: DrawingClient | undefined;
     let disposed = false;
-    const nativeAssembly = new URLSearchParams(window.location.search).has('nativeAssembly');
-    void Promise.all([fetch(nativeAssembly ? '/native-assembly-version.json' : '/model-version.json').then(r => r.json()), fetch(nativeAssembly ? '/native-assembly-preview.json' : '/preview.json').then(r => r.json())]).then(([version, scene]: [ModelVersion, PreviewScene]) => {
+    const query = new URLSearchParams(window.location.search);
+    const nativeAssembly = query.has('nativeAssembly');
+    const nativePart = query.get('nativePart');
+    const versionUrl = nativePart ? `/native-part/${encodeURIComponent(nativePart)}.json` : nativeAssembly ? '/native-assembly-version.json' : '/model-version.json';
+    const previewUrl = nativePart ? `/native-part/${encodeURIComponent(nativePart)}-preview.json` : nativeAssembly ? '/native-assembly-preview.json' : '/preview.json';
+    void Promise.all([fetch(versionUrl).then(r => r.json()), fetch(previewUrl).then(r => r.json())]).then(([version, scene]: [ModelVersion, PreviewScene]) => {
       if (disposed) return;
       version = { ...version, inspection: { ...version.inspection, capabilities: { operations: [], exportFormats: ['fcstd', 'step', 'stl'] } } };
       workspace = new WorkspaceState(version.sessionId, async endpoint => endpoint === 'freecad/list' ? [version] : []);
       drawings = new DrawingClient(version.sessionId, async () => [], () => {}, () => {});
       const input = { phase: 'plain', draftRev: 0, occurrences: [] };
+      let previewAttempts = 0;
       setProps({ model: { versionId: version.versionId, title: version.title },
-        cad: { id: version.sessionId, workspace, drawings, preview: async () => scene, open: () => {}, edit: async () => {}, select: async () => {},
+        cad: { id: version.sessionId, workspace, drawings, preview: async () => {
+          if (query.has('previewFailure') && previewAttempts++ === 0) throw new Error('测试：预览暂时不可用');
+          return scene;
+        }, open: () => {}, edit: async () => {}, select: async () => {},
           formats: async () => ({ importFormats: [], exportFormats: ['fcstd', 'step', 'stl'], operations: [] }), export: async () => {}, insert: () => false },
         useInput: ((selector: (value: unknown) => unknown) => selector(input)) as ComponentProps<typeof ModelCard>['useInput'],
         inputActions: { captureInsertion: () => ({ start: 0, end: 0 }), persistDraft: () => {} } as unknown as ComponentProps<typeof ModelCard>['inputActions'],

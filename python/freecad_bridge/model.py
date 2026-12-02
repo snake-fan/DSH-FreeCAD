@@ -12,6 +12,7 @@ from .protocol import RpcError, job_path, positive_number
 from .document import DocumentOperations, validate_native_archive
 from .assembly import AssemblyOperations, open_document
 from .drawing import DrawingOperations
+from .parametric import ParametricOperations
 
 DEFAULT_PARAMETERS = {"width": 40.0, "depth": 30.0, "height": 30.0, "thickness": 4.0, "holeDiameter": 5.0}
 PARAMETER_PROPERTIES = {"width": "Width", "depth": "Depth", "height": "Height", "thickness": "Thickness", "holeDiameter": "HoleDiameter"}
@@ -35,7 +36,7 @@ def bounds(shape):
     return {"min": [float(box.XMin), float(box.YMin), float(box.ZMin)], "max": [float(box.XMax), float(box.YMax), float(box.ZMax)]}
 
 
-class ModelController(DrawingOperations, AssemblyOperations, DocumentOperations):
+class ModelController(ParametricOperations, DrawingOperations, AssemblyOperations, DocumentOperations):
     def __init__(self, root):
         import FreeCAD as App
         import FreeCADGui as Gui
@@ -225,7 +226,7 @@ class ModelController(DrawingOperations, AssemblyOperations, DocumentOperations)
         if self._assembly_root() is not None:
             return self.inspect_assembly()
         if self._is_generic():
-            return self.inspect_document()
+            return self.inspect_parametric(self.inspect_document())
         report = self._inspect_bracket()
         document_report = self.inspect_document()
         report["kind"] = "bracket"

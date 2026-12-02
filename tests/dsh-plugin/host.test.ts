@@ -18,6 +18,7 @@ import { HostConnectionService, type PeerScope } from '@deepseek-ai/dsh-client-c
 import { installHost, type FreeCadHostService } from '../../packages/dsh-plugin/src/index.js';
 import { createReadHandler } from '../../packages/dsh-plugin/src/rpc.js';
 import type { DrawingRecord, ModelVersion, PreviewScene } from '../../packages/contracts/src/index.js';
+import { enclosureDesign, plateDesign } from '../fixtures/parts.js';
 
 const version: ModelVersion = {
   modelId: 'model-one', versionId: 'version-one', sessionId: 'session-one',
@@ -49,6 +50,7 @@ function fakeService(overrides: Partial<FreeCadHostService> = {}): FreeCadHostSe
   return {
     status: async () => ({ available: true, executable: '/test/FreeCAD', platform: 'test', architecture: 'test', protocolVersion: 1, activeJobs: 0, message: 'Test executable only.' }),
     createBracket: async () => structuredClone(version),
+    createPart: async () => structuredClone(version),
     changeHole: async () => structuredClone(version),
     importModel: async () => ({ ...structuredClone(version), source: 'import' }),
     editModel: async () => structuredClone(version),
@@ -104,7 +106,7 @@ test('real Cordis/native tool pipeline persists a fixed-version preview on succe
   }));
   t.after(() => ctx.fiber.dispose());
   assert.deepEqual(ctx.tools.schemas().map((tool) => tool.name).sort(), [
-    'freecad_cancel_job', 'freecad_change_hole', 'freecad_create_assembly', 'freecad_create_bracket', 'freecad_create_drawing', 'freecad_edit_assembly', 'freecad_edit_model', 'freecad_export_model', 'freecad_files', 'freecad_formats', 'freecad_import_model', 'freecad_inspect', 'freecad_inspect_drawing', 'freecad_jobs', 'freecad_list_versions', 'freecad_open_editor', 'freecad_status',
+    'freecad_cancel_job', 'freecad_change_hole', 'freecad_create_assembly', 'freecad_create_bracket', 'freecad_create_drawing', 'freecad_create_part', 'freecad_edit_assembly', 'freecad_edit_model', 'freecad_export_model', 'freecad_files', 'freecad_formats', 'freecad_import_model', 'freecad_inspect', 'freecad_inspect_drawing', 'freecad_jobs', 'freecad_list_versions', 'freecad_open_editor', 'freecad_status',
   ]);
   const result = await ctx.tools.execute({
     agent, log: { turn: 1, step: 1 }, signal: new AbortController().signal,
@@ -134,6 +136,58 @@ test('failed geometry cannot publish model metadata', async (t) => {
   });
   assert.equal(result.results[0]!.result.isError, true);
   assert.equal(result.results[0]!.result.meta, undefined);
+});
+
+test('official parametric tool preserves nested expressions, active session and native presentation metadata', async t => {
+  let calls = 0;
+  const { ctx, agent, session } = await mount(fakeService({ createPart: async input => {
+    calls++; assert.equal(input.sessionId, version.sessionId); assert.equal(input.presentationTurn, 1);
+    assert.equal(input.title, '带盖外壳'); assert.deepEqual(input.design, enclosureDesign); assert.ok(input.signal instanceof AbortSignal);
+    return { ...structuredClone(version), title: '带盖外壳' };
+  } }));
+  t.after(() => ctx.fiber.dispose());
+  const run = async (id: string, args: unknown) => (await ctx.tools.execute({ agent, log: { turn: 1, step: 1 }, signal: new AbortController().signal,
+    calls: [{ type: 'tool-call', id: ToolCallId(id), name: 'freecad_create_part', arguments: JSON.stringify(args) }] })).results[0]!.result;
+  const result = await run('parametric-create', { title: '带盖外壳', design: enclosureDesign });
+  assert.equal(result.isError, false);
+  assert.deepEqual(result.meta, { freecad: { schemaVersion: 1, sessionId: version.sessionId, modelId: version.modelId,
+    versionId: version.versionId, title: '带盖外壳', turn: 1 } });
+  const malformed = structuredClone(plateDesign) as unknown as { bodies: { features: { length: unknown }[] }[] };
+  malformed.bodies[0].features[0].length = 3;
+  const rejected = await run('parametric-malformed', { design: malformed });
+  assert.equal(rejected.isError, true); assert.equal(rejected.meta, undefined); assert.equal(calls, 1);
+  assert.equal(session.snapshotEvents().filter(event => event.type === 'tool/result' && event.data.meta).length, 1);
+});
+
+test('parametric creation failure, missing conversation and cancellation cannot publish a result', async t => {
+  let calls = 0;
+  const { ctx, agent } = await mount(fakeService({ createPart: async () => { calls++; throw new Error('Pocket has no valid solid'); } }));
+  t.after(() => ctx.fiber.dispose());
+  const execute = async (id: string, active: Agent | undefined, signal: AbortSignal) => (await ctx.tools.execute({ agent: active, signal,
+    calls: [{ type: 'tool-call', id: ToolCallId(id), name: 'freecad_create_part', arguments: JSON.stringify({ design: plateDesign }) }] })).results[0]!.result;
+  const failure = await execute('parametric-failed', agent, new AbortController().signal);
+  assert.equal(failure.isError, true); assert.equal(failure.meta, undefined);
+  assert.equal((await execute('parametric-no-session', undefined, new AbortController().signal)).isError, true);
+  assert.equal((await execute('parametric-cancelled', agent, AbortSignal.abort())).isError, true);
+  assert.equal(calls, 1);
+});
+
+test('official feature and edge edit schemas retain exact expressions and user references', async t => {
+  const feature = { id: 'CenterBoss', kind: 'pad', z: 'Thickness', length: 'Thickness * 2', profiles: [{ kind: 'circle', x: 'Width / 2', y: 'Depth / 2', diameter: 'HoleDiameter * 2' }] };
+  const selection = { modelId: version.modelId, versionId: version.versionId, objectId: 'MountingHoles', elementType: 'edge', elementKey: 'Edge4' };
+  const received: unknown[] = [];
+  const { ctx, agent } = await mount(fakeService({ editModel: async input => {
+    assert.equal(input.sessionId, version.sessionId); assert.equal(input.presentationTurn, 1);
+    assert.deepEqual(input.selection, selection); received.push(input.operation); return version;
+  } }));
+  t.after(() => ctx.fiber.dispose());
+  const operations = [{ kind: 'add-feature', objectId: selection.objectId, feature }, { kind: 'fillet', objectId: selection.objectId, edges: ['Edge4'], size: 1 }];
+  for (const [index, operation] of operations.entries()) {
+    const result = (await ctx.tools.execute({ agent, log: { turn: 1, step: 1 }, signal: new AbortController().signal,
+      calls: [{ type: 'tool-call', id: ToolCallId(`parametric-edit-${index}`), name: 'freecad_edit_model', arguments: JSON.stringify({ versionId: version.versionId, operation, selection }) }] })).results[0]!.result;
+    assert.equal(result.isError, false); assert.ok(result.meta);
+  }
+  assert.deepEqual(received, operations);
 });
 
 test('model tools do not accept a caller-selected conversation or dispatch after cancellation', async (t) => {
@@ -198,7 +252,7 @@ test('exact FreeCAD routes coexist with the real Connection shared API intercept
   assert.notEqual((await shared.fetch(wrongMethod, ctx.connection.browserPeer)).status, 200);
   const invalid = new Request('http://127.0.0.1/api/freecad/status', { method:'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({type:'client-request',rpcId:'bad',method:'freecad/preview',payload:{}}) });
   assert.equal((await shared.fetch(invalid, ctx.connection.browserPeer)).status, 400);
-  assert.equal(ctx.tools.schemas().length, 17, 'host plugin was not unloaded by an interceptor collision');
+  assert.equal(ctx.tools.schemas().length, 18, 'host plugin was not unloaded by an interceptor collision');
 });
 
 

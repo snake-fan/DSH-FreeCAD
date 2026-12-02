@@ -64,10 +64,12 @@ await check('actual Electron node:sqlite commits and reopens a disk database', a
 const version = { sessionId: 'desktop-probe', modelId: 'model-one', versionId: 'version-one', title: 'Bracket 5 mm' };
 const preview = { schemaVersion: 1, modelId: version.modelId, versionId: version.versionId, units: 'mm', meshes: [] };
 let receivedSession;
+let receivedPart;
 let disposeCalls = 0;
 const service = {
   status: async () => ({ available: true, message: 'Contract probe: fake CAD service, no FreeCAD process.' }),
   createBracket: async (input) => { receivedSession = input.sessionId; return structuredClone(version); },
+  createPart: async (input) => { receivedSession = input.sessionId; receivedPart = input; return structuredClone(version); },
   changeHole: async () => structuredClone(version),
   importModel: async (input) => {
     assert.equal(input.sessionId, version.sessionId);
@@ -106,7 +108,7 @@ try {
   await ctx.plugin(nativeExecutor);
   await ctx.plugin({ name: 'desktop-contract-freecad', inject: ['tools', 'agents'], apply: (owned) => installHost(owned, service) });
   await check('installed Cordis and native executor persist plugin fixed-version metadata', async () => {
-    assert.deepEqual(ctx.tools.schemas().map((tool) => tool.name).sort(), ['freecad_cancel_job', 'freecad_change_hole', 'freecad_create_assembly', 'freecad_create_bracket', 'freecad_create_drawing', 'freecad_edit_assembly', 'freecad_edit_model', 'freecad_export_model', 'freecad_files', 'freecad_formats', 'freecad_import_model', 'freecad_inspect', 'freecad_inspect_drawing', 'freecad_jobs', 'freecad_list_versions', 'freecad_open_editor', 'freecad_status']);
+    assert.deepEqual(ctx.tools.schemas().map((tool) => tool.name).sort(), ['freecad_cancel_job', 'freecad_change_hole', 'freecad_create_assembly', 'freecad_create_bracket', 'freecad_create_drawing', 'freecad_create_part', 'freecad_edit_assembly', 'freecad_edit_model', 'freecad_export_model', 'freecad_files', 'freecad_formats', 'freecad_import_model', 'freecad_inspect', 'freecad_inspect_drawing', 'freecad_jobs', 'freecad_list_versions', 'freecad_open_editor', 'freecad_status']);
     const session = Session.create(SessionId(version.sessionId));
     session.append('turn/start', { turn: 1 });
     const result = await ctx.tools.execute({
@@ -118,6 +120,17 @@ try {
     const metadata = { freecad: { schemaVersion: 1, ...version, turn: 1 } };
     assert.deepEqual(result.results[0].result.meta, metadata);
     assert.deepEqual(session.snapshotEvents().find((event) => event.type === 'tool/result').data.meta, metadata);
+  });
+  await check('installed native executor preserves nested parametric design expressions and result metadata', async () => {
+    const session = Session.create(SessionId(version.sessionId)); session.append('turn/start', { turn: 1 });
+    const design = { parameters: [{ name: 'Width', value: 80 }, { name: 'Wall', value: 3 }],
+      bodies: [{ id: 'CaseBody', features: [{ id: 'BasePad', kind: 'pad', z: '0', length: 'Wall',
+        profiles: [{ kind: 'rectangle', x: 'Wall + 5', y: '0', width: 'Width - 2 * Wall', height: '50' }] }] }] };
+    const result = await ctx.tools.execute({ agent: { session }, log: { turn: 1, step: 1 }, signal: new AbortController().signal,
+      calls: [{ type: 'tool-call', id: ToolCallId('desktop-part'), name: 'freecad_create_part', arguments: JSON.stringify({ design }) }] });
+    assert.equal(result.results[0].result.isError, false);
+    assert.deepEqual(receivedPart.design, design); assert.equal(receivedPart.sessionId, version.sessionId);
+    assert.deepEqual(result.results[0].result.meta, { freecad: { schemaVersion: 1, ...version, turn: 1 } });
   });
   await check('installed attachment service contract admits only current-session files to native import', async () => {
     const session = Session.create(SessionId(version.sessionId));
@@ -167,7 +180,7 @@ try {
     const chunk = await shared.fetch(request('freecad/export-chunk', chunkPayload), ctx.connection.browserPeer);
     assert.equal(Buffer.from((await chunk.json()).result.value.data, 'base64').toString(), 'STEP fixture');
     assert.equal((await shared.fetch(request('freecad/export-chunk', chunkPayload), { principal: { kind: 'guest' } })).status, 403);
-    assert.equal(ctx.tools.schemas().length, 17);
+    assert.equal(ctx.tools.schemas().length, 18);
   });
 } finally { await ctx.fiber.dispose(); }
 assert.equal(disposeCalls, 1);

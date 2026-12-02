@@ -4,19 +4,22 @@ import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { BracketParameters, ChangeHoleInput, CreateBracketInput, EnvironmentStatus, ModelInspection,
   ModelVersion, PreviewScene, ImportModelInput, EditModelInput, ExportModelInput, ModelExport, ModelCapabilities, ModelOperation,
-  CreateAssemblyInput, EditAssemblyInput, AssemblyInstance, AssemblyJoint, CreateDrawingInput, DrawingRecord, DrawingFormat } from '../../contracts/src/index.js';
+  CreateAssemblyInput, EditAssemblyInput, AssemblyInstance, AssemblyJoint, CreateDrawingInput, DrawingRecord, DrawingFormat,
+  CreatePartInput, PartDesignDefinition } from '../../contracts/src/index.js';
 import { findFreeCad, launchBridge, BridgeRpcError, type Bridge, type LaunchOptions } from './bridge.js';
 import { VersionStore, type StoredVersion, type EditorRecord, type JobRecord, type ModelEvent } from './store.js';
 import { installFreeCad } from './install.js';
 import { durableWrite, syncDirectory } from './files.js';
 import { assemblyDefinition, assemblyId, assemblyPlacement, assertAssembly, assertAssemblyResult, assertGeometryReference } from './assembly.js';
 import { assertDrawingInspection, drawingFile, drawingFormat, DrawingPublicationDeferredError, executeDrawing, recoverDrawings, validateDrawingInput } from './drawing.js';
+import { assertPartDesignInspection, evaluateDimension, validateAdditionalFeature, validatePartDesign } from './part-design.js';
 
 export { VersionStore } from './store.js';
 export type { EditorRecord, JobRecord, ModelEvent } from './store.js';
 export { launchBridge, findFreeCad } from './bridge.js';
 export { assertAssembly, assertAssemblyResult } from './assembly.js';
 export { assertDrawingInspection } from './drawing.js';
+export { assertPartDesignInspection, validatePartDesign, evaluateDimension } from './part-design.js';
 
 export interface ServiceOptions {
   dataDir: string;
@@ -42,6 +45,7 @@ export function modelFormat(value: string): string {
 interface TaskInput {
   sessionId: string; modelId: string; title: string; parameters?: BracketParameters;
   operation?: ModelOperation;
+  partDesign?: PartDesignDefinition;
   importedFrom?: ModelVersion['importedFrom'];
   importBytes?: Buffer;
   assembly?: { parts: (Omit<AssemblyInstance, 'linkObjectId'> & { bytes: Buffer; label?: string })[]; groundedInstanceId: string; joints: AssemblyJoint[] };
@@ -154,6 +158,14 @@ export class FreeCadService {
       parameters, parent: null, signal: input.signal, presentationTurn: input.presentationTurn });
   }
 
+  async createPart(input: CreatePartInput): Promise<ModelVersion> {
+    await this.admit(input.sessionId);
+    this.assertTurn(input.presentationTurn);
+    const partDesign = validatePartDesign(input.design);
+    return this.run({ sessionId: input.sessionId, modelId: randomUUID(), title: input.title ?? '参数化零件',
+      partDesign, parent: null, signal: input.signal, presentationTurn: input.presentationTurn });
+  }
+
   async changeHole(input: ChangeHoleInput): Promise<ModelVersion> {
     await this.admit(input.sessionId);
     this.assertTurn(input.presentationTurn);
@@ -220,6 +232,17 @@ export class FreeCadService {
     validateOperation(input.operation);
     const parent = this.store.get(input.sessionId, input.versionId);
     if (parent.inspection.kind === 'assembly') throw new Error('Use editAssembly with an exact instance selection; direct geometry edits would bypass native assembly constraints');
+    if (input.operation.kind === 'add-feature') validateAdditionalFeature(parent.inspection, input.operation.objectId, input.operation.feature);
+    if (input.operation.kind === 'fillet' || input.operation.kind === 'chamfer') {
+      const operation = input.operation;
+      const object = parent.inspection.objects?.find(object => object.objectId === operation.objectId);
+      if (!object || object.kind !== 'shape' || object.solidCount !== 1) throw new Error('Fillet and chamfer require an exact visible single-solid PartDesign body tip');
+      if (parent.inspection.partDesign && !parent.inspection.partDesign.bodies.some(body => body.tipObjectId === operation.objectId)) throw new Error('Select the current PartDesign body tip');
+      const scene = await this.getPreview(input.sessionId, parent.versionId);
+      const mesh = scene.meshes.find(mesh => mesh.objectId === operation.objectId && !mesh.instancePath && mesh.geometryKind !== 'mesh');
+      if (!mesh || operation.edges.some(edge => !mesh.edges.some(candidate => candidate.elementKey === edge))) throw new Error('A fillet or chamfer edge does not exist in the exact source version');
+      if (input.selection && (input.selection.elementType !== 'edge' || !operation.edges.includes(input.selection.elementKey))) throw new Error('The selected edge must be included in the requested fillet or chamfer');
+    }
     if (input.selection) {
       const ref = input.selection;
       const parameterSource = input.operation.kind === 'set-property'
@@ -710,7 +733,7 @@ export class FreeCadService {
     const advance = !input.parent || expectedCurrent === input.parent.versionId;
     this.active.set(jobId, controller);
     this.store.startJob(jobId, input.sessionId, { modelId: input.modelId, baseVersionId: input.parent?.versionId ?? null,
-      operation: input.assembly ? 'create-assembly' : input.assemblyEdit ? 'edit-assembly' : input.importedFrom ? 'import' : input.operation ? input.operation.kind : input.parent ? 'change-hole' : 'create-bracket' });
+      operation: input.partDesign ? 'create-part' : input.assembly ? 'create-assembly' : input.assemblyEdit ? 'edit-assembly' : input.importedFrom ? 'import' : input.operation ? input.operation.kind : input.parent ? 'change-hole' : 'create-bracket' });
     let bridge: Bridge | undefined;
     let committed = false;
     try {
@@ -732,6 +755,8 @@ export class FreeCadService {
           if (input.assemblyEdit) await bridge.call('edit_assembly', input.assemblyEdit);
           else if (input.operation) await bridge.call('edit_model', { operation: input.operation });
           else await bridge.call('set_hole_diameter', { diameter: input.parameters!.holeDiameter });
+        } else if (input.partDesign) {
+          await bridge.call('create_part', { design: input.partDesign, label: input.title, outputPath: modelPath });
         } else if (input.assembly) {
           const sourceDirectory = join(attemptDirectory, 'parts');
           await mkdir(sourceDirectory, { recursive: true });
@@ -763,6 +788,7 @@ export class FreeCadService {
         await bridge!.call('open_document', { path: modelPath });
         const report = await bridge!.call<ModelInspection>('inspect');
         assertInspection(report, input.parameters);
+        if (input.partDesign) assertPartDesignInspection(report, input.partDesign);
         if (input.operation && input.parent) assertOperationResult(input.parent.inspection, report, input.operation);
         if (input.assembly) assertAssemblyResult(report, { groundedInstanceId: input.assembly.groundedInstanceId,
           instances: input.assembly.parts, joints: input.assembly.joints });
@@ -905,11 +931,35 @@ export function validateOperation(value: ModelOperation): void {
     if (!finite(value.diameter) || value.diameter <= 0 || !finite(value.depth) || value.depth <= 0 || !vector(value.position) || !vector(value.direction) || Math.hypot(...value.direction) < 1e-9) throw new Error('Cylinder dimensions and direction must be positive and nonzero');
   } else if (value.kind === 'scale-mesh') {
     if (!finite(value.factor) || value.factor <= 0 || value.factor > 1000) throw new Error('Mesh scale must be greater than zero and no larger than 1000');
+  } else if (value.kind === 'fillet' || value.kind === 'chamfer') {
+    if (!finite(value.size) || value.size <= 0 || value.size > 10000 || !Array.isArray(value.edges) || value.edges.length < 1 || value.edges.length > 64
+      || value.edges.some(edge => typeof edge !== 'string' || !/^Edge[1-9]\d*$/.test(edge)) || new Set(value.edges).size !== value.edges.length) throw new Error('Fillet and chamfer require a positive size and 1–64 distinct exact EdgeN identities');
+  } else if (value.kind === 'add-feature') {
+    if (!value.feature || !['pad', 'pocket'].includes(value.feature.kind)) throw new Error('Additional features must be a structured pad or pocket');
   } else throw new Error('Unsupported model operation');
 }
 
 export function assertOperationResult(before: ModelInspection, after: ModelInspection, operation: ModelOperation): void {
   const close = (a: number, b: number) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) <= 1e-5 * Math.max(1, Math.abs(b));
+  if (before.partDesign) {
+    const next = after.partDesign;
+    if (!next || next.parameters.length !== before.partDesign.parameters.length || next.bodies.length !== before.partDesign.bodies.length) throw new Error('Editing lost the native parametric feature tree');
+    for (const parameter of before.partDesign.parameters) {
+      const current = next.parameters.find(candidate => candidate.objectId === parameter.objectId && candidate.name === parameter.name);
+      const expected = operation.kind === 'set-property' && operation.objectId === parameter.objectId && operation.property === parameter.name ? operation.value : parameter.value;
+      if (!current || !close(current.value, expected)) throw new Error('An unrelated design parameter changed during the edit');
+    }
+    for (const body of before.partDesign.bodies) {
+      const current = next.bodies.find(candidate => candidate.objectId === body.objectId);
+      const appending = (operation.kind === 'fillet' || operation.kind === 'chamfer' || operation.kind === 'add-feature') && body.tipObjectId === operation.objectId;
+      const newType = operation.kind === 'add-feature' ? (operation.feature.kind === 'pad' ? 'PartDesign::Pad' : 'PartDesign::Pocket')
+        : operation.kind === 'fillet' ? 'PartDesign::Fillet' : 'PartDesign::Chamfer';
+      if (!current || current.features.length !== body.features.length + (appending ? 1 : 0)
+        || body.features.some((feature, index) => feature.objectId !== current.features[index].objectId || feature.typeId !== current.features[index].typeId)
+        || (!appending && current.tipObjectId !== body.tipObjectId)
+        || (appending && current.features.at(-1)!.typeId !== newType)) throw new Error('Editing changed an unrelated native feature or body');
+    }
+  }
   const oldObject = before.objects?.find(object => object.objectId === operation.objectId);
   const newObject = after.objects?.find(object => object.objectId === operation.objectId);
   if (operation.kind === 'set-property') {
@@ -917,12 +967,34 @@ export function assertOperationResult(before: ModelInspection, after: ModelInspe
     if (!property || !close(property.value, operation.value)) throw new Error('Saved parameter differs from the requested value');
   } else if (operation.kind === 'cut-cylinder') {
     if (!(after.geometry.volume < before.geometry.volume - 1e-7)) throw new Error('The cylinder did not remove material from the model');
+  } else if (operation.kind === 'fillet' || operation.kind === 'chamfer') {
+    const check = after.checks.find(check => check.name === `requested-${operation.kind}` && check.passed
+      && (check.actual as { baseObjectId?: string } | undefined)?.baseObjectId === operation.objectId);
+    const result = check?.actual as { objectId?: string; baseObjectId?: string; edges?: string[]; size?: number } | undefined;
+    if (!result || result.baseObjectId !== operation.objectId || !Array.isArray(result.edges) || result.edges.length !== operation.edges.length
+      || result.edges.some((edge, index) => edge !== operation.edges[index]) || typeof result.size !== 'number' || !close(result.size, operation.size)) throw new Error('Saved native edge treatment differs from the request');
+    const replacement = after.objects?.find(object => object.objectId === result.objectId);
+    if (!replacement || replacement.kind !== 'shape' || replacement.solidCount !== 1 || !replacement.dependencies?.includes(operation.objectId)
+      || after.geometry.solidCount !== before.geometry.solidCount || Math.abs(after.geometry.volume - before.geometry.volume) <= 1e-7) throw new Error('Native edge treatment did not preserve the solid and source dependency');
+  } else if (operation.kind === 'add-feature') {
+    const check = after.checks.find(check => check.name === 'requested-add-feature' && check.passed
+      && (check.actual as { baseObjectId?: string } | undefined)?.baseObjectId === operation.objectId);
+    const result = check?.actual as { objectId?: string; baseObjectId?: string; kind?: string; length?: number; z?: number } | undefined;
+    const parameters = new Map(before.partDesign?.parameters.map(parameter => [parameter.name, parameter.value]));
+    if (!result || result.objectId !== operation.feature.id || result.kind !== operation.feature.kind
+      || typeof result.length !== 'number' || !close(result.length, evaluateDimension(operation.feature.length, parameters))
+      || typeof result.z !== 'number' || !close(result.z, evaluateDimension(operation.feature.z, parameters))) throw new Error('Saved native feature dimensions differ from the request');
+    const replacement = after.objects?.find(object => object.objectId === operation.feature.id);
+    const materialDelta = after.geometry.volume - before.geometry.volume;
+    if (!replacement || replacement.kind !== 'shape' || replacement.solidCount !== 1 || !replacement.dependencies?.includes(operation.objectId)
+      || after.geometry.solidCount !== before.geometry.solidCount
+      || (operation.feature.kind === 'pad' ? materialDelta <= 1e-7 : materialDelta >= -1e-7)) throw new Error('Additional feature did not change material or preserve the source solid as requested');
   } else {
     if (!oldObject?.bounds || !newObject?.bounds) throw new Error('Edited object has no measurable bounds');
     for (let axis = 0; axis < 3; axis++) {
       if (operation.kind === 'translate') {
         if (!(['min', 'max'] as const).every(end => close(newObject.bounds![end][axis], oldObject.bounds![end][axis] + operation.vector[axis]))) throw new Error('Saved object was not translated as requested');
-      } else if (!close(newObject.bounds.max[axis] - newObject.bounds.min[axis], (oldObject.bounds.max[axis] - oldObject.bounds.min[axis]) * operation.factor)) throw new Error('Saved mesh was not scaled as requested');
+      } else if (operation.kind === 'scale-mesh' && !close(newObject.bounds.max[axis] - newObject.bounds.min[axis], (oldObject.bounds.max[axis] - oldObject.bounds.min[axis]) * operation.factor)) throw new Error('Saved mesh was not scaled as requested');
     }
   }
   if (operation.kind !== 'set-property') {
@@ -946,6 +1018,7 @@ export function assertInspection(value: ModelInspection, expected?: BracketParam
       || box.min.some((n, axis) => n > box.max[axis])) throw new Error('Document geometry or bounds are invalid');
     if (expected) throw new Error('Bracket operation returned an incompatible document');
     if (value.kind === 'assembly') assertAssembly(value);
+    if (value.partDesign) assertPartDesignInspection(value);
     return;
   }
   expected ??= value.parameters ? validateParameters(value.parameters) : undefined;

@@ -79,10 +79,11 @@ test('real native TechDraw SVG and FCStd retain their source identity and file d
   await page.locator('.fc-drawing-card').screenshot({ path: '.test-output/browser-results/native-drawing.png' });
 });
 
-for (const variant of ['original', 'edited', 'historical', 'assembly'] as const) {
+for (const variant of ['original', 'edited', 'historical', 'assembly', 'parts-plate', 'parts-enclosure'] as const) {
   test(`native ${variant} drawing keeps dimensions and title block readable inside A4`, async ({ page, request }) => {
     const response = await request.get(`/native-drawing-layout/${variant}.json`);
-    test.skip(!response.ok() && (await response.text()).includes('ENOENT') && (await response.text()).includes('stage7-integration-latest.json'), 'Run stage7 integration to provide native TechDraw artifacts');
+    const reportName = variant.startsWith('parts-') ? 'parts-integration-latest.json' : 'stage7-integration-latest.json';
+    test.skip(!response.ok() && (await response.text()).includes('ENOENT') && (await response.text()).includes(reportName), 'Run native integration to provide TechDraw artifacts');
     expect(response.ok(), await response.text()).toBeTruthy();
     const drawing = await response.json() as DrawingRecord;
     await page.goto(`/native-drawing-layout/${variant}.svg`);

@@ -55,6 +55,22 @@ class DocumentBoundaryTests(unittest.TestCase):
         controller._world_geometry = lambda _, geometry: geometry
         self.assertEqual([item.Name for item, _, _ in controller._document_geometry()], ["Surface"])
 
+    def test_part_container_aggregate_is_skipped_without_deduplicating_its_children(self):
+        shape = SimpleNamespace(isNull=lambda: False, Faces=[object()])
+        first = SimpleNamespace(Name="First", TypeId="Part::Feature", Shape=shape)
+        second = SimpleNamespace(Name="Second", TypeId="Part::Feature", Shape=shape)
+        parent = SimpleNamespace(Name="ImportedPart", TypeId="App::Part", Shape=shape, Group=[first, second])
+        controller = DocumentOperations()
+        controller._require = lambda: SimpleNamespace(Objects=[parent, first, second])
+        controller._visible = lambda _: True
+        transformed = []
+        def world(obj, geometry):
+            transformed.append(obj.Name)
+            return geometry
+        controller._world_geometry = world
+        self.assertEqual([obj.Name for obj, _, _ in controller._document_geometry()], ["First", "Second"])
+        self.assertEqual(transformed, ["First", "Second"])
+
     def test_property_editor_mode_supports_runtime_named_flags_and_legacy_masks(self):
         for mode, expected in (([], False), (["ReadOnly"], True), (["Hidden"], False), (0, False), (1, True), (3, True)):
             with self.subTest(mode=mode):

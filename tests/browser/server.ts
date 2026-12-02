@@ -5,14 +5,27 @@ import { repeatedPartPreview } from './assembly-fixture.js';
 
 const root = process.cwd();
 const drawingReport = resolve(root, process.env.DSH_DRAWING_REPORT ?? '.test-output/stage7-integration-latest.json');
+const partsReport = resolve(root, process.env.DSH_PARTS_REPORT ?? '.test-output/parts-integration-latest.json');
 const server = createServer(async (request, response) => {
   try {
+    const part = /^\/native-part\/(plate|edited|enclosure|enclosureEdited)(-preview)?\.json$/.exec(request.url ?? '');
+    if (part) {
+      const latest = JSON.parse(await readFile(partsReport, 'utf8'));
+      const variant = latest.variants?.[part[1]];
+      if (latest.passed !== true || !variant?.version?.inspection?.partDesign || typeof variant.previewPath !== 'string') throw new Error('参数化零件测试缺少已通过的原生结果');
+      response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      response.end(part[2] ? await readFile(resolve(root, variant.previewPath)) : JSON.stringify(variant.version));
+      return;
+    }
     // Test-only raw documents let the browser measure native SVG geometry.
     // Production previews continue to use an inert image blob.
-    const layout = /^\/native-drawing-layout\/(original|edited|historical|assembly)\.(json|svg|FCStd)$/.exec(request.url ?? '');
+    const layout = /^\/native-drawing-layout\/(original|edited|historical|assembly|parts-plate|parts-enclosure)\.(json|svg|FCStd)$/.exec(request.url ?? '');
     if (layout) {
-      const latest = JSON.parse(await readFile(drawingReport, 'utf8'));
-      const drawing = latest[layout[1]];
+      const partDrawing = layout[1].startsWith('parts-');
+      const latest = JSON.parse(await readFile(partDrawing ? partsReport : drawingReport, 'utf8'));
+      const key = layout[1] === 'parts-plate' ? 'plateDrawing' : layout[1] === 'parts-enclosure' ? 'enclosureDrawing' : layout[1];
+      const drawing = latest[key];
+      if (partDrawing && latest.passed !== true) throw new Error('参数化零件制图测试缺少已通过的原生结果');
       if (!drawing?.drawingId || typeof latest.dataDir !== 'string') throw new Error('工程图布局测试缺少原生图纸记录');
       response.writeHead(200, { 'Content-Type': layout[2] === 'json' ? 'application/json' : layout[2] === 'svg' ? 'image/svg+xml' : 'application/octet-stream', 'Cache-Control': 'no-store' });
       response.end(layout[2] === 'json' ? JSON.stringify(drawing) : await readFile(resolve(latest.dataDir, 'drawings', drawing.drawingId, layout[2] === 'svg' ? 'page.svg' : 'drawing.FCStd')));

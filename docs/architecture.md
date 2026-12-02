@@ -12,7 +12,7 @@
 
 本方案同时承载从零建模、模型附件导入、单零件修改、装配定位与配合、工程图及尺寸标注。新建模型保留可编辑尺寸参数；导入模型保留已有参数，不要求重建文件缺失的原始参数历史。导出调用 FreeCAD 当前可用且适合对象类型的能力。
 
-除下节明确列出的实现外，下文的模块划分、数据字段、逻辑工具名称和状态机仍是完整目标设计，不应全部视为已完成能力。设计默认值 D1—D10 与 PRD 对齐。实施基线为 TypeScript/Cordis、React/Three.js、FreeCAD Python/Qt、本机 JSON-RPC，以及 SQLite + FCStd 版本存储。每阶段的任务、技术与完成标准见 [分阶段技术路线](technical-roadmap.md)。
+除下节明确列出的实现外，下文的模块划分、数据字段、逻辑工具名称和状态机仍是完整目标设计，不应全部视为已完成能力。设计默认值 D1—D11 与 PRD 对齐。实施基线为 TypeScript/Cordis、React/Three.js、FreeCAD Python/Qt、本机 JSON-RPC，以及 SQLite + FCStd 版本存储。每阶段的任务、技术与完成标准见 [分阶段技术路线](technical-roadmap.md)。
 
 ## 阶段 4 已落地的实现
 
@@ -34,13 +34,21 @@
 
 `model_events` 使用递增序号与唯一事件 ID 持久保存版本/选择记录；读取可按游标重放。客户端按会话读取版本并与已有聊天模型卡身份合并；版本持久化所属 `presentationTurn`，人工保存继承来源 turn，因此工具回执丢失但版本已经提交时仍能恢复到对话历史。旧数据仅在可由父链确定来源时挂载，不能把不明归属的版本随意追加到其他消息。任务状态和取消继续由现有工具提供。
 
+## 0.5 参数化零件扩展
+
+`freecad_create_part` 接收有限的声明式特征定义，而不是任意代码：命名长度参数、独立 Body、XY 平面上的矩形／圆形草图及 Pad／Pocket。TypeScript 与 Python 分别验证结构、身份、规模和算术表达式；FreeCAD 创建原生约束、属性和表达式，保存文件无需插件类即可继续编辑。
+
+文档元数据保留定义，检查时读取当前原生参数，核对实际草图几何和特征依赖。`ModelInspection.partDesign` 返回参数与每个 Body 的特征及末端对象身份；核心核对请求结果后复用不可变版本发布。`freecad_edit_model` 的 `add-feature` 可追加草图拉伸／切除，`fillet/chamfer` 使用精确保存版本中的边。新增操作保持原生依赖，检查实际材料变化和非目标实体不变，不把失败特征降级为静态外形。
+
+客户端只在相关历史模型卡添加默认折叠的尺寸／特征检查信息，参数来自固定版本，不提供绕过版本流程的直接改写。既有预览、引用、人工保存、导出和工程图链路复用同一文档检查器；自动执行保持 offscreen，真实桌面操作另行验收。当前工具总数十八个。能力边界与样例见 [参数化零件](parametric-parts.md)。
+
 ## 0.5 原生装配扩展
 
 产品版本与工程阶段分别管理，1.0 必须通过 [发布标准](release-policy.md)。阶段 6 增加 `freecad_create_assembly` 与 `freecad_edit_assembly`。来源经会话与摘要校验，按内容归档；FreeCAD 内嵌来源对象和参数链，创建原生 Assembly、App::Link 和固定／旋转关节。发布前保存重开，检查求解状态、实际关节残差、固定实例与来源身份。实例引用包含 `instancePath`，预览使用世界坐标。新工具复用原有任务、不可变发布、历史和客户端入口，不另设汇总面板。输入、边界及验证见 [原生装配](assembly.md)。
 
 ## 0.5 原生工程图扩展
 
-阶段 7 新增 `freecad_create_drawing` 与 `freecad_inspect_drawing`，当前共十七个工具。`DrawingRecord` 与 `ModelVersion` 分开持久化，固定 `sourceModelId`、`sourceVersionId`、`sourceSha256`，不改模型当前指针。来源经会话权限和摘要校验后复制到独立任务目录，保留原生模型参数与自包含装配实例。
+阶段 7 新增 `freecad_create_drawing` 与 `freecad_inspect_drawing`，工程图加入后为十七个工具；参数化零件加入后为十八个。`DrawingRecord` 与 `ModelVersion` 分开持久化，固定 `sourceModelId`、`sourceVersionId`、`sourceSha256`，不改模型当前指针。来源经会话权限和摘要校验后复制到独立任务目录，保留原生模型参数与自包含装配实例。
 
 Python `DrawingOperations` 在同一后台 Qt 主线程创建原生 TechDraw 页面、嵌入模板、主／俯／右三视图和 `DrawViewDimension`。线性尺寸引用投影边／顶点，直径引用可唯一匹配的圆形投影；检查用原生测量值、引用和源圆柱面身份，不能以手写文本冒充尺寸。核心再次核对 A4 横向、第三角投影方向、实例、外形尺寸、孔径及源几何。尺寸坐标相对所属视图；视图比例和实际毫米读数独立验证。
 

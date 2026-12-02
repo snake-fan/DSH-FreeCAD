@@ -120,7 +120,7 @@ try {
   assert.ok(previews.some(item => item.versionId === report.original.versionId && item.ok));
   assert.ok(previews.some(item => item.versionId === report.edited.versionId && item.ok));
   result.fixtureResult = JSON.parse(await readFile(fixtureResult, 'utf8'));
-  assert.equal(result.fixtureResult.toolSchemas.length, 17);
+  assert.equal(result.fixtureResult.toolSchemas.length, 18);
   assert.deepEqual(errors, []);
   result.passed = true;
 } catch (error) {

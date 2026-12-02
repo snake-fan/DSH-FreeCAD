@@ -138,7 +138,7 @@ try {
   await page.getByText(title, { exact: true }).first().click();
   await page.waitForFunction(() => document.querySelectorAll('.fc-drawing-card img').length === 3);
   result.persistedHistoryRecoveredWithoutDuplicates = true;
-  const fixture = JSON.parse(await readFile(fixtureResult, 'utf8')); assert.equal(fixture.toolSchemas.length, 17);
+  const fixture = JSON.parse(await readFile(fixtureResult, 'utf8')); assert.equal(fixture.toolSchemas.length, 18);
   assert.deepEqual(errors, []); result.passed = true;
 } catch (error) {
   result.passed = false; result.failure = error.stack || String(error);

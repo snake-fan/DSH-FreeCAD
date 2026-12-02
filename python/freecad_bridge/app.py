@@ -39,6 +39,8 @@ def start():
 
     def dispatch(method, params):
         nonlocal manual_observer
+        if method == "create_part":
+            return controller.create_part(params)
         if method == "create_drawing":
             return controller.create_drawing(params)
         if method == "open_drawing":
@@ -51,7 +53,7 @@ def start():
             return {"protocolVersion": PROTOCOL_VERSION, "freecadVersion": ".".join(App.Version()[:3]),
                     "executionMode": execution_mode, "qtPlatform": qt_platform,
                     "mainWindowVisible": bool(Gui.getMainWindow().isVisible()),
-                    "pythonVersion": platform.python_version(), "capabilities": ["create_bracket", "open_document", "close_document", "set_hole_diameter", "inspect", "save", "preview", "probe", "start_manual_watch", "recompute_document", "import_model", "edit_model", "export_model", "capabilities", "create_assembly", "edit_assembly", "create_drawing", "open_drawing", "inspect_drawing", "export_drawing"]}
+                    "pythonVersion": platform.python_version(), "capabilities": ["create_bracket", "create_part", "open_document", "close_document", "set_hole_diameter", "inspect", "save", "preview", "probe", "start_manual_watch", "recompute_document", "import_model", "edit_model", "export_model", "capabilities", "create_assembly", "edit_assembly", "create_drawing", "open_drawing", "inspect_drawing", "export_drawing"]}
         if method == "create_assembly":
             return controller.create_assembly(params)
         if method == "edit_assembly":

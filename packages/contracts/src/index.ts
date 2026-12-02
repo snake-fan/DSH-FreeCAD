@@ -9,6 +9,36 @@ export interface BracketParameters {
   holeDiameter: number;
 }
 
+/** Restricted arithmetic expressions in named millimeter parameters, never Python. */
+export type PartDimension = string;
+export type PartProfile =
+  | { kind: 'rectangle'; x: PartDimension; y: PartDimension; width: PartDimension; height: PartDimension }
+  | { kind: 'circle'; x: PartDimension; y: PartDimension; diameter: PartDimension };
+export interface PartFeature {
+  id: string;
+  kind: 'pad' | 'pocket';
+  /** XY sketch elevation; pads extend +Z and pockets cut -Z. */
+  z: PartDimension;
+  length: PartDimension;
+  profiles: PartProfile[];
+}
+export interface PartDesignDefinition {
+  parameters: { name: string; value: number }[];
+  bodies: { id: string; label?: string; features: PartFeature[] }[];
+}
+export interface CreatePartInput {
+  sessionId: string;
+  title?: string;
+  design: PartDesignDefinition;
+  presentationTurn?: number;
+  signal?: AbortSignal;
+}
+export interface PartDesignInspection {
+  parameters: { objectId: string; name: string; value: number; unit: 'mm' }[];
+  bodies: { objectId: string; label: string; tipObjectId: string;
+    features: { objectId: string; label: string; typeId: string }[] }[];
+}
+
 export type Vector3Tuple = [number, number, number];
 /** FreeCAD placement: millimeters and a unit quaternion in x/y/z/w order. */
 export interface AssemblyPlacement {
@@ -105,6 +135,7 @@ export interface ModelInspection {
   parameters: BracketParameters | null;
   objects?: ModelObjectInspection[];
   assembly?: AssemblyInspection;
+  partDesign?: PartDesignInspection;
   editableProperties?: { objectId: string; name: string; value: number; unit?: string }[];
   capabilities?: { operations: string[]; exportFormats: string[]; importFormats?: string[] };
   geometry: {
@@ -148,7 +179,9 @@ export type ModelOperation =
   | { kind: 'set-property'; objectId: string; property: string; value: number }
   | { kind: 'translate'; objectId: string; vector: Vector3Tuple }
   | { kind: 'cut-cylinder'; objectId: string; diameter: number; depth: number; position: Vector3Tuple; direction: Vector3Tuple }
-  | { kind: 'scale-mesh'; objectId: string; factor: number };
+  | { kind: 'scale-mesh'; objectId: string; factor: number }
+  | { kind: 'add-feature'; objectId: string; feature: PartFeature }
+  | { kind: 'fillet' | 'chamfer'; objectId: string; edges: string[]; size: number };
 
 export interface ImportModelInput {
   sessionId: string;

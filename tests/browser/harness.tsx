@@ -13,7 +13,8 @@ function Harness() {
   const [failure, setFailure] = useState<string | null>(null);
   useEffect(() => {
     const query = new URLSearchParams(window.location.search);
-    const resource = query.has('nativeAssembly') ? '/native-assembly-preview.json' : query.has('assembly') ? '/assembly-preview.json' : query.has('mesh') ? '/mesh-preview.json' : '/preview.json';
+    const nativePart = query.get('nativePart');
+    const resource = nativePart ? `/native-part/${encodeURIComponent(nativePart)}-preview.json` : query.has('nativeAssembly') ? '/native-assembly-preview.json' : query.has('assembly') ? '/assembly-preview.json' : query.has('mesh') ? '/mesh-preview.json' : '/preview.json';
     void fetch(resource).then(async (response) => {
       if (!response.ok) throw new Error(await response.text());
       const value = await response.json() as PreviewScene;

@@ -20,6 +20,7 @@ import { WorkspaceState } from './workspace.js';
 import { historyModelsForTurn } from './history.js';
 import { DrawingClient } from './drawings.js';
 import { DrawingCard } from './DrawingCard.js';
+import { PartDetails } from './PartDetails.js';
 import { drawingAddress, parseDrawingAddress, drawingTurnDefinition, historyDrawingsForTurn } from './turn-drawings.js';
 
 const ID = 'dsh-freecad';
@@ -63,7 +64,9 @@ export function ModelCard({ cad, model, expanded = false, useInput, inputActions
   const [choice, setChoice] = useState<{ version: ModelVersion; expected: string | null } | null>(null);
   const history = useSyncExternalStore(cad.workspace.subscribe, cad.workspace.getSnapshot, cad.workspace.getSnapshot);
   const version = history.versions.find(item => item.versionId === model.versionId);
+  const title = version?.title ?? model.title;
   const assembly = version?.inspection.kind === 'assembly' ? version.inspection.assembly : undefined;
+  const partDesign = version?.inspection.partDesign;
   const unresolved = version && history.versions.some(item => item.modelId === version.modelId && item.publication === 'conflict' && !item.conflictResolved);
   const canResolve = version && unresolved && (version.isCurrent || (version.publication === 'conflict' && !version.conflictResolved));
   const editorError = history.editors.find(editor => editor.baseVersionId === model.versionId && editor.lastError)?.lastError;
@@ -116,14 +119,14 @@ export function ModelCard({ cad, model, expanded = false, useInput, inputActions
     inputActions.persistDraft();
   };
 
-  return <section aria-label={model.title} className="fc-ui fc-card" data-expanded={expanded}>
+  return <section aria-label={title} className="fc-ui fc-card" data-expanded={expanded}>
     <div className="fc-header">
       <div className="fc-heading">
         <span className="fc-model-icon"><CadIcon name="cube" size={21} /></span>
         <div>
-          <strong className="fc-title">{model.title}</strong>
+          <strong className="fc-title">{title}</strong>
           <div className="fc-meta">
-            <span>{assembly ? `装配 · ${assembly.instances.length} 个零件 · ${assembly.solver.status === 'solved' && assembly.solver.code === 0 ? '已求解' : '求解需检查'}` : version?.source === 'manual' ? '人工保存' : version?.source === 'import' ? '导入模型' : 'FreeCAD'}</span>
+            <span>{assembly ? `装配 · ${assembly.instances.length} 个零件 · ${assembly.solver.status === 'solved' && assembly.solver.code === 0 ? '已求解' : '求解需检查'}` : version?.source === 'manual' ? '人工保存' : version?.source === 'import' ? '导入模型' : partDesign ? '参数化模型' : 'FreeCAD'}</span>
             <span aria-hidden="true">·</span>
             <span>固定版本 <span className="fc-version">{model.versionId.slice(0, 8)}</span></span>
             {version?.isCurrent && <span className="fc-current">当前版本</span>}
@@ -163,6 +166,7 @@ export function ModelCard({ cad, model, expanded = false, useInput, inputActions
     {failure ? <div role="alert" className="fc-state fc-state--error"><CadIcon name="alert" size={26} /><p>{failure}</p><button className="fc-button fc-button--outline" type="button" onClick={() => setAttempt((value) => value + 1)}>重试加载</button></div> : scene ?
       <ModelViewer scene={scene} selection={selected} onSelectionChange={changeSelection} selectionRemovalAvailable={false} height={expanded ? 'min(65vh, 650px)' : 320} /> :
       <div role="status" className="fc-state"><CadIcon name="spinner" size={24} /><p>正在加载模型…</p></div>}
+    {partDesign && <PartDetails key={model.versionId} design={partDesign} />}
     <p className="fc-footer" data-selected={selected.length > 0}><CadIcon name={selected.length ? 'check' : 'cursor'} size={14} />{selected.length ? `已引用 ${selected.length} 个几何对象。输入修改要求后发送。` : '点选零件、面或边，添加到当前对话引用。'}</p>
     {canResolve && <div className="fc-conflict">
       <span>有并发修改，选择接下来使用的版本。</span>

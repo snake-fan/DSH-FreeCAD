@@ -41,9 +41,17 @@ pnpm pack:dev
 
 应产生新的模型卡，旧消息的模型仍为 5 mm 孔。也可切到「面」模式，点选孔的内壁，确认输入框出现引用卡片，再发送修改要求。聊天内与右侧模型应同步高亮该引用。
 
-当前注册十七个工具，工程图新增 `freecad_create_drawing`、`freecad_inspect_drawing`，装配新增 `freecad_create_assembly`、`freecad_edit_assembly`；文件工具为 `freecad_files`、`freecad_formats`、`freecad_import_model`、`freecad_edit_model`、`freecad_export_model`，原有工具为：`freecad_status`、`freecad_create_bracket`、`freecad_change_hole`、`freecad_inspect`、`freecad_open_editor`、`freecad_list_versions`、`freecad_jobs`、`freecad_cancel_job`。如果 Agent 找不到这些工具，先检查插件是否已启用以及组件是否报错；若有错误，在插件页查看安装或加载详情。
+当前注册十八个工具，参数化零件新增 `freecad_create_part`，工程图新增 `freecad_create_drawing`、`freecad_inspect_drawing`，装配新增 `freecad_create_assembly`、`freecad_edit_assembly`；文件工具为 `freecad_files`、`freecad_formats`、`freecad_import_model`、`freecad_edit_model`、`freecad_export_model`，原有工具为：`freecad_status`、`freecad_create_bracket`、`freecad_change_hole`、`freecad_inspect`、`freecad_open_editor`、`freecad_list_versions`、`freecad_jobs`、`freecad_cancel_job`。如果 Agent 找不到这些工具，先检查插件是否已启用以及组件是否报错；若有错误，在插件页查看安装或加载详情。
 
 当前 0.5 支持模型附件导入、结构化修改、按版本导出、原生固定／旋转装配，以及固定布局的工程图，使用与限制见 [附件导入与导出](model-files.md)、[装配](assembly.md) 与 [工程图](drawings.md)。通用任意建模仍待实现。DSH 的公开引用接口尚不支持按引用身份删除，因此需要取消旧选择时，先在输入框删除引用卡片；Ctrl 减选和空白清空的完整草稿联动仍待完成。
+
+## 参数化零件试用
+
+在新对话发送：
+
+> 请用 freecad_create_part 做一块 100 × 60 × 6 mm 的底板，四角各有直径 6 mm 的通孔，孔心距相邻边各 12 mm。保留可编辑参数并展示。
+
+展开模型卡的「尺寸与特征」，核对尺寸，再发送“将宽度改为 120 mm，保留孔心到边缘的距离和旧版本”。卡片应显示新旧两个固定版本。追加安装柱、外壳及上盖示例见 [参数化零件](parametric-parts.md)；当前只支持 XY 草图及所列原生操作，不将此步骤视为已完成真实 Desktop 验收。
 
 ## 工程图试用
 

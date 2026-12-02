@@ -7,7 +7,7 @@ import type {} from '@deepseek-ai/dsh-client-connection';
 import type {} from '@deepseek-ai/dsh-agent';
 import { FreeCadService } from '../../core/src/index.js';
 import type { EditModelInput, ExportModelInput, GeometryReference, ImportModelInput, ModelCapabilities, ModelExport, ModelOperation, ModelVersion,
-  CreateAssemblyInput, EditAssemblyInput, AssemblyPlacement, CreateDrawingInput, DrawingRecord } from '../../contracts/src/index.js';
+  CreateAssemblyInput, EditAssemblyInput, AssemblyPlacement, CreateDrawingInput, DrawingRecord, CreatePartInput, PartDesignDefinition } from '../../contracts/src/index.js';
 import { installReadRoutes, drawingDownloadUrl, type FreeCadExportService, type FreeCadWorkspaceService, type FreeCadDrawingService } from './rpc.js';
 import { installWorkspaceContext } from './context.js';
 import { conversationFiles, withConversationFile } from './attachments.js';
@@ -31,6 +31,7 @@ export const Config: z<Config> = z.object({
 /** The seam used by the Cordis integration test; production uses FreeCadService. */
 export interface FreeCadHostService extends FreeCadWorkspaceService, FreeCadExportService, FreeCadDrawingService {
   createBracket(input: Parameters<FreeCadService['createBracket']>[0]): Promise<ModelVersion>;
+  createPart(input: CreatePartInput): Promise<ModelVersion>;
   changeHole(input: Parameters<FreeCadService['changeHole']>[0]): Promise<ModelVersion>;
   importModel(input: ImportModelInput): Promise<ModelVersion>;
   editModel(input: EditModelInput): Promise<ModelVersion>;
@@ -61,6 +62,40 @@ const assemblyEndpointParameter = {
   properties: {
     instanceId: { type: 'string' as const, required: true },
     elementKey: { type: 'string' as const, description: 'Exact FaceN or EdgeN from the source object; omit to use the instance origin.' },
+  },
+} as const;
+
+const dimensionParameter = { type: 'string', required: true,
+  description: 'Millimeter expression using numeric literals, declared parameter names, + - * / and parentheses only; for example Width - 2 * Wall.' } as const;
+const optionalDimensionParameter = { type: 'string', description: dimensionParameter.description } as const;
+const partDesignParameter = {
+  type: 'object', required: true, additionalProperties: false,
+  description: 'Native editable bodies built from XY sketches. Pads extend +Z; pockets cut -Z from their sketch z elevation. Rectangles use their lower-left x/y; circles use center x/y.',
+  properties: {
+    parameters: { type: 'array', required: true, description: '1–32 unique ASCII names and positive millimeter values, each at most 10000.', items: {
+      type: 'object', additionalProperties: false, properties: {
+        name: { type: 'string', required: true }, value: { type: 'number', required: true },
+      },
+    } },
+    bodies: { type: 'array', required: true, description: '1–8 bodies. All body, feature and generated featureIdSketch names must be globally unique ASCII identifiers.', items: {
+      type: 'object', additionalProperties: false, properties: {
+        id: { type: 'string', required: true }, label: { type: 'string' },
+        features: { type: 'array', required: true, description: '1–32 sequential features; first must be pad. Each body must remain one connected solid.', items: {
+          type: 'object', additionalProperties: false, properties: {
+            id: { type: 'string', required: true }, kind: { type: 'string', required: true, enum: ['pad', 'pocket'] },
+            z: dimensionParameter, length: dimensionParameter,
+            profiles: { type: 'array', required: true, description: '1–16 closed profiles per feature, at most 128 total. Multiple circles in one pocket create a hole pattern.', items: {
+              type: 'object', additionalProperties: false, properties: {
+                kind: { type: 'string', required: true, enum: ['rectangle', 'circle'] },
+                x: dimensionParameter, y: dimensionParameter,
+                width: optionalDimensionParameter, height: optionalDimensionParameter,
+                diameter: optionalDimensionParameter,
+              },
+            } },
+          },
+        } },
+      },
+    } },
   },
 } as const;
 
@@ -126,7 +161,7 @@ export function installHost(ctx: Context, service: FreeCadHostService): void {
 
   ctx.tools.register(defineTool({
     name: 'freecad_create_bracket',
-    description: 'Create a real editable L-bracket in local FreeCAD, check the geometry, save an immutable FCStd version, and show an interactive model in this conversation. Dimensions are millimeters. Only this bracket primitive is implemented in this prototype.',
+    description: 'Create a real editable L-bracket in local FreeCAD, check the geometry, save an immutable FCStd version, and show an interactive model in this conversation. Dimensions are millimeters. For other parameterized parts such as plates or enclosures, use freecad_create_part.',
     parameters: {
       title: { type: 'string', description: 'Human-readable model title.' },
       width: { type: 'number', description: 'Bracket width in mm; default 40.' },
@@ -140,6 +175,19 @@ export function installHost(ctx: Context, service: FreeCadHostService): void {
       const id = sessionId(exec);
       const turn = activeTurn(ctx, exec);
       const version = await service.createBracket({ ...args, sessionId: id, signal: exec.signal, presentationTurn: turn });
+      return presentedVersion(version, turn);
+    },
+  }));
+
+  ctx.tools.register(defineTool({
+    name: 'freecad_create_part',
+    description: 'Create editable native Sketcher/PartDesign parts from a bounded parametric recipe, then save, reopen, check and show an immutable version. Supports rectangle/circle sketches on XY planes with pad (+Z) and pocket (-Z); no arbitrary Python, sloped planes or implicit face inference. Use named positive millimeter parameters and arithmetic expression strings for every geometric value. A plate uses rectangle pad at z="0", length="Thickness", followed by circle pockets at z="Thickness". A box uses outer rectangle pad length="Height", then an inset rectangle pocket at z="Height", length="Height - Base"; a separate body can form its lid. Keep dimensions coupled through expressions. Each body must remain one connected solid. Modify saved dimensions using inspected Parameters properties in freecad_edit_model; native fillet/chamfer accept exact inspected tip edges.',
+    parameters: { title: { type: 'string', description: 'Human-readable model title.' }, design: partDesignParameter },
+    output: { ...jsonOutput, presentationMeta: modelMetadata },
+    async execute(args, exec) {
+      const id = sessionId(exec), turn = activeTurn(ctx, exec);
+      const version = await service.createPart({ sessionId: id, title: args.title, design: args.design as PartDesignDefinition,
+        signal: exec.signal, presentationTurn: turn });
       return presentedVersion(version, turn);
     },
   }));
@@ -216,13 +264,13 @@ export function installHost(ctx: Context, service: FreeCadHostService): void {
 
   ctx.tools.register(defineTool({
     name: 'freecad_edit_model',
-    description: 'Modify one exact immutable model version in a separate FreeCAD work document. First inspect objects and editableProperties. Supported operations are set-property for a reported numeric parameter, translate (millimeter vector), cut-cylinder on a valid solid, and scale-mesh (positive uniform factor). The cylinder uses an explicit millimeter position, axis direction, diameter and depth; a selected face does not infer those dimensions. Preserve the user reference exactly; never guess a different object/version. Keep original versions and previews. Unsupported geometry fails without publishing a replacement.',
+    description: 'Modify one exact immutable model version in a separate FreeCAD work document. First inspect objects, partDesign and editableProperties. Operations: set-property for a reported numeric parameter; add-feature to append a pad/pocket to the exact visible tip of a plugin-created parametric body, referencing its existing parameters; translate (millimeter vector); cut-cylinder on a valid solid; scale-mesh (positive uniform factor); fillet or chamfer on exact EdgeN identities of a visible single-solid PartDesign body tip, with size in mm. New features and edge treatments retain native history. Preserve the user reference exactly. A cylinder or added feature requires explicit dimensions and position; a selected face does not infer a sketch plane. Never guess another object/version. Keep original versions and previews. Unsupported geometry fails without publishing a replacement.',
     parameters: {
       versionId: { type: 'string', required: true },
       operation: {
         type: 'object', required: true, additionalProperties: false,
         properties: {
-          kind: { type: 'string', enum: ['set-property', 'translate', 'cut-cylinder', 'scale-mesh'], required: true },
+          kind: { type: 'string', enum: ['set-property', 'translate', 'cut-cylinder', 'scale-mesh', 'fillet', 'chamfer', 'add-feature'], required: true },
           objectId: { type: 'string', required: true },
           property: { type: 'string' }, value: { type: 'number' },
           vector: { type: 'array', items: { type: 'number' } },
@@ -230,6 +278,8 @@ export function installHost(ctx: Context, service: FreeCadHostService): void {
           position: { type: 'array', items: { type: 'number' } },
           direction: { type: 'array', items: { type: 'number' } },
           factor: { type: 'number' },
+          edges: { type: 'array', items: { type: 'string' } }, size: { type: 'number' },
+          feature: partDesignParameter.properties.bodies.items.properties.features.items,
         },
       },
       selection: {

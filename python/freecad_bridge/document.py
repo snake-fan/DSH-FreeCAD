@@ -22,7 +22,7 @@ MODULES = {"step": "Import", "iges": "Part", "brep": "Part", "stl": "Mesh", "obj
 REGISTERED_MODULES = {"step": {"Import", "ImportGui"}, "iges": {"Part", "Import", "ImportGui"}}
 NUMERIC_PROPERTIES = {
     "App::PropertyLength", "App::PropertyDistance", "App::PropertyFloat", "App::PropertyInteger",
-    "App::PropertyAngle", "App::PropertyFloatConstraint", "App::PropertyIntegerConstraint",
+    "App::PropertyAngle", "App::PropertyFloatConstraint", "App::PropertyIntegerConstraint", "App::PropertyQuantityConstraint",
 }
 CONSTRUCTION_TYPES = {
     "App::Origin", "App::Plane", "App::Line", "App::Point", "PartDesign::Plane",
@@ -144,7 +144,7 @@ class DocumentOperations:
     def capabilities(self, params=None):
         imports = self._registered_formats("import")
         exports = self._registered_formats("export")
-        operations = ["set-property", "translate", "cut-cylinder", "scale-mesh"]
+        operations = ["set-property", "translate", "cut-cylinder", "scale-mesh", "fillet", "chamfer", "add-feature"]
         if self.document is not None:
             objects = self._document_geometry()
             kinds = {kind for _, kind, _ in objects}
@@ -160,6 +160,13 @@ class DocumentOperations:
                 operations.append("cut-cylinder")
             if "mesh" in kinds:
                 operations.append("scale-mesh")
+            if any(kind == "shape" and obj.getParentGeoFeatureGroup() is not None
+                   and obj.getParentGeoFeatureGroup().TypeId == "PartDesign::Body"
+                   and obj.getParentGeoFeatureGroup().Tip == obj and len(geometry.Solids) == 1
+                   for obj, kind, geometry in objects):
+                operations.extend(("fillet", "chamfer"))
+                if self._require().Meta.get("DSHPartDesign"):
+                    operations.append("add-feature")
             if kinds != {"shape"}:
                 exports = [item for item in exports if item not in ("step", "iges", "brep")]
         return {"importFormats": imports, "exportFormats": exports, "operations": operations}
@@ -232,7 +239,10 @@ class DocumentOperations:
         for obj in document.Objects:
             if obj.TypeId.startswith("App::Link"):
                 raise RpcError(-32030, "Linked instances require assembly support; import a self-contained single-part document")
-            if obj.TypeId in CONSTRUCTION_TYPES or not self._visible(obj) or obj.TypeId == "PartDesign::Body":
+            # App::Part exposes a computed aggregate Shape in current FreeCAD.
+            # Its children are traversed separately and already receive their
+            # parent's world transform; counting both doubles STEP assemblies.
+            if obj.TypeId in CONSTRUCTION_TYPES or not self._visible(obj) or obj.TypeId in ("PartDesign::Body", "App::Part"):
                 continue
             if hasattr(obj, "Mesh"):
                 mesh = obj.Mesh
@@ -322,7 +332,7 @@ class DocumentOperations:
         if obj is None:
             raise RpcError(-32602, "Object does not exist in the selected version: " + object_id)
         kind = operation.get("kind")
-        if kind not in ("set-property", "translate", "cut-cylinder", "scale-mesh"):
+        if kind not in ("set-property", "translate", "cut-cylinder", "scale-mesh", "fillet", "chamfer", "add-feature"):
             raise RpcError(-32602, "Unsupported edit operation")
         before_metadata = dict(document.Meta)
         checks = []
@@ -402,6 +412,10 @@ class DocumentOperations:
                 cut.Visibility = True
                 checks.append({"name": "material-removed", "passed": float(cut.Shape.Volume) < float(geometry.Volume) - 1e-8,
                                "actual": float(geometry.Volume - cut.Shape.Volume)})
+            elif kind in ("fillet", "chamfer"):
+                checks.append(self._finish_edges(obj, operation))
+            elif kind == "add-feature":
+                self._add_part_feature(obj, operation)
             else:
                 factor = positive_number(operation.get("factor"), "factor", maximum=1000)
                 if not hasattr(obj, "Mesh") or not obj.Mesh.CountFacets:
