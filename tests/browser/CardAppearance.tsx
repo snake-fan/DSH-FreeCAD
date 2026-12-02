@@ -35,5 +35,5 @@ export function CardAppearance() {
     });
     return () => { disposed = true; workspace?.dispose(); drawings?.dispose(); };
   }, []);
-  return <main style={{ width: 'min(720px, calc(100% - 32px))', margin: '36px auto', fontFamily: 'system-ui' }}>{props && <ModelCard {...props} />}</main>;
+  return <main style={{ width: 'min(720px, calc(100% - 32px))', margin: new URLSearchParams(window.location.search).has('offscreen') ? '2400px auto 36px' : '36px auto', fontFamily: 'system-ui' }}>{props && <ModelCard {...props} />}</main>;
 }

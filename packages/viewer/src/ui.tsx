@@ -102,6 +102,7 @@ const styles = `
 .fc-state {display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;min-height:260px;padding:26px;color:var(--fc-muted);background:var(--fc-soft);text-align:center;font-size:12px}
 .fc-state p {margin:0;max-width:420px;overflow-wrap:anywhere}
 .fc-state--error>.fc-icon{color:#b2712b}
+.fc-preview-slot{width:100%}.fc-preview-placeholder{min-height:0;border-top:1px solid var(--fc-border)}
 .fc-message {display:flex;align-items:flex-start;gap:7px;margin:0;padding:10px 16px;background:var(--fc-soft);color:var(--fc-muted);font-size:11px;line-height:18px;overflow-wrap:anywhere;border-top:1px solid var(--fc-border)}
 .fc-message>.fc-icon{margin-top:1px}.fc-message--error{color:var(--dsw-alias-state-error-primary,#ae5b40)}
 .fc-part-details{border-top:1px solid var(--fc-border);font-size:11px}

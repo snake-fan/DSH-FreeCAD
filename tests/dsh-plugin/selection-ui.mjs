@@ -93,22 +93,23 @@ try {
   if (!await page.getByText(title, { exact: true }).isVisible()) await page.getByText('未分组', { exact: true }).click();
   await page.getByText(title, { exact: true }).first().click();
   await page.getByRole('button', { name: '放大预览', exact: true }).last().waitFor({ timeout: 15000 });
-  await page.waitForFunction(() => document.querySelectorAll('canvas').length >= 2);
+  await page.locator('.fc-card[data-expanded="false"] .fc-preview-slot').last().scrollIntoViewIfNeeded();
+  await page.locator('.fc-card[data-expanded="false"] canvas').last().waitFor();
   result.inlineCards = await page.getByRole('button', { name: '放大预览', exact: true }).count();
   assert.equal(result.inlineCards, 2);
   await page.screenshot({ path: join(runDir, 'inline.png'), fullPage: true });
   await page.getByRole('button', { name: '放大预览', exact: true }).last().click();
   await page.waitForFunction(() => {
-    const canvases = [...document.querySelectorAll('canvas')];
-    if (canvases.length < 3) return false;
-    const box = canvases.at(-1).getBoundingClientRect();
+    const canvas = document.querySelector('.fc-card[data-expanded="true"] canvas');
+    if (!canvas) return false;
+    const box = canvas.getBoundingClientRect();
     return box.width > 250 && box.height > 250 && box.left > 0 && box.right <= window.innerWidth;
   });
   // DSH animates the sidebar and ResizeObserver refits the WebGL camera.
   await page.waitForTimeout(700);
   await page.screenshot({ path: join(runDir, 'expanded.png'), fullPage: true });
   result.expandedCanvases = await page.locator('canvas').count();
-  const expandedCanvas = page.locator('canvas').last();
+  const expandedCanvas = page.locator('.fc-card[data-expanded="true"] canvas');
   const box = await expandedCanvas.boundingBox();
   assert.ok(box);
   // With the fitted isometric bracket this point lies inside the upright face.

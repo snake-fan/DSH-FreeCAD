@@ -6,6 +6,7 @@ import { validatePreview } from '../../packages/client/src/preview.js';
 import { CardAppearance } from './CardAppearance.js';
 import { DrawingAppearance } from './DrawingAppearance.js';
 import { WorkingModel } from './WorkingModel.js';
+import { PreviewBenchmark } from './PreviewBenchmark.js';
 
 function Harness() {
   const [scene, setScene] = useState<PreviewScene | null>(null);
@@ -36,4 +37,4 @@ function Harness() {
 }
 
 const query = new URLSearchParams(window.location.search);
-createRoot(document.getElementById('root')!).render(query.has('workingModel') ? <WorkingModel /> : query.has('drawing') || query.has('nativeDrawing') ? <DrawingAppearance /> : query.has('card') ? <CardAppearance /> : <Harness />);
+createRoot(document.getElementById('root')!).render(query.has('previewBenchmark') ? <PreviewBenchmark /> : query.has('workingModel') ? <WorkingModel /> : query.has('drawing') || query.has('nativeDrawing') ? <DrawingAppearance /> : query.has('card') ? <CardAppearance /> : <Harness />);

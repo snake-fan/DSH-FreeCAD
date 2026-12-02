@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { cpus, release, totalmem } from 'node:os';
+import { performance } from 'node:perf_hooks';
 import { FreeCadService, launchBridge } from '../packages/core/src/index.js';
 import type { Bridge, LaunchOptions } from '../packages/core/src/bridge.js';
 import type { ModelInspection, ModelVersion } from '../packages/contracts/src/index.js';
@@ -15,6 +17,7 @@ await mkdir(root, { recursive: true });
 const sessionId = 'shared-working-model';
 let editorBridge: Bridge | undefined, editorLaunches = 0;
 const backgrounds: unknown[] = [], failures: string[] = [];
+const timings: { operation: string; elapsedMs: number }[] = [];
 let gate: { diameter: number; entered: () => void; release: Promise<void> } | undefined;
 const launch = async (options: LaunchOptions): Promise<Bridge> => {
   const real = await launchBridge({ ...options, mode: 'task' });
@@ -55,7 +58,9 @@ const waitDirty = async (dirty: boolean) => {
 };
 const report: Record<string, unknown> = { observedAt: new Date().toISOString(), root, dataDir,
   scope: 'Native save callbacks, editor mailbox and race checks in isolated offscreen processes; not Desktop human acceptance',
-  platform: process.platform, architecture: process.arch, backgrounds, failures };
+  platform: process.platform, architecture: process.arch, backgrounds, failures, timings,
+  machine: { operatingSystem: release(), cpu: cpus()[0]?.model, logicalCores: cpus().length, memoryBytes: totalmem(), node: process.version },
+  timingScope: 'Single-run wall time in isolated native processes; save-to-preview includes immediate Host scan and validation, excludes production polling interval and browser rendering; not a performance acceptance threshold' };
 try {
   console.log('Open one working document; reuse it and synchronize a completed manual save');
   const initial = await service.createBracket({ sessionId });
@@ -67,20 +72,24 @@ try {
   await editorBridge!.call('set_hole_diameter', { diameter: 6 });
   await waitDirty(true);
   assert.equal((await current()).versionId, initial.versionId, 'Unsaved geometry must not update the preview');
+  const saveStarted = performance.now();
   await editorBridge!.call('save', { path: workingPath });
   await service.syncEditors();
   const manual = await current(); report.manual = manual;
   assert.equal(manual.source, 'manual'); assert.equal(manual.inspection.geometry.holeDiameter, 6);
   assert.equal(await hash(workingPath), await hash(file(manual)));
   assert.equal((await service.getPreview(sessionId, manual.versionId)).versionId, manual.versionId);
+  timings.push({ operation: 'manual-save-to-validated-preview', elapsedMs: performance.now() - saveStarted });
 
   console.log('Apply an Agent edit into the already-open clean FreeCAD document');
+  const agentStarted = performance.now();
   const automatic = await service.changeHole({ sessionId, versionId: manual.versionId, diameter: 8 });
   assert.equal(automatic.isCurrent, true, JSON.stringify(await editor())); report.automatic = automatic;
   assert.equal(await nativeDiameter(), 8);
   assert.equal(await hash(workingPath), await hash(file(automatic)));
   assert.equal(editorLaunches, 1); assert.equal((await editor()).workspace, opened.workspace);
   assert.equal((await editor()).dirty, false);
+  timings.push({ operation: 'agent-edit-to-same-file-and-preview', elapsedMs: performance.now() - agentStarted });
 
   console.log('Reject automatic overwrite of unsaved changes and stale user choices');
   await editorBridge!.call('set_hole_diameter', { diameter: 7 }); await waitDirty(true);
@@ -134,9 +143,44 @@ try {
   assert.equal(afterSaveAs.isCurrent, true); assert.equal(await nativeDiameter(), 14);
   assert.equal(await hash(renamed), await hash(file(afterSaveAs)));
   assert.equal(editorLaunches, 1); report.afterSaveAs = afterSaveAs;
+
+  console.log('Export the working result, reimport into a new conversation, and continue through an exact face reference');
+  const continuationStarted = performance.now();
+  const exportResult = await service.exportModel({ sessionId, versionId: afterSaveAs.versionId, format: 'fcstd' });
+  const exportedFile = await service.getExportFile(sessionId, exportResult.exportId);
+  assert.equal(await hash(exportedFile.path), exportResult.sha256);
+  const imported = await service.importModel({ sessionId: 'continued-conversation', path: exportedFile.path,
+    fileName: exportedFile.fileName, title: '重新附加的工作模型', presentationTurn: 0 });
+  assert.notEqual(imported.modelId, afterSaveAs.modelId);
+  assert.equal(imported.importedFrom?.sha256, exportResult.sha256);
+  const importedScene = await service.getPreview(imported.sessionId, imported.versionId);
+  const hole = imported.inspection.geometry.cylinderFaces.find(face => Math.abs(face.radius - 7) < 1e-6);
+  assert.ok(hole);
+  const mesh = importedScene.meshes.find(item => item.faces.some(face => face.elementKey === hole.elementKey));
+  assert.ok(mesh);
+  const selection = { modelId: imported.modelId, versionId: imported.versionId, objectId: mesh.objectId,
+    elementType: 'face' as const, elementKey: hole.elementKey };
+  const continued = await service.editModel({ sessionId: imported.sessionId, versionId: imported.versionId, selection,
+    operation: { kind: 'set-property', objectId: 'Parameters', property: 'HoleDiameter', value: 16 } });
+  assert.ok(continued.inspection.geometry.cylinderFaces.some(face => Math.abs(face.radius - 8) < 1e-6));
+  assert.equal(continued.parentVersionId, imported.versionId);
+  assert.equal(await hash(exportedFile.path), exportResult.sha256, 'The supplied attachment must remain unchanged');
+  assert.equal((await current()).versionId, afterSaveAs.versionId, 'A new conversation must not change the original working model');
+  assert.equal(await nativeDiameter(), 14);
+  assert.equal(await hash(renamed), await hash(file(afterSaveAs)));
+  await assert.rejects(service.editModel({ sessionId: continued.sessionId, versionId: continued.versionId, selection,
+    operation: { kind: 'set-property', objectId: 'Parameters', property: 'HoleDiameter', value: 17 } }), /version|版本|reference/i);
+  report.exported = exportResult; report.imported = imported; report.continued = continued;
+  timings.push({ operation: 'export-import-exact-reference-edit', elapsedMs: performance.now() - continuationStarted });
+  await service.dispose(); service = new FreeCadService(options);
+  assert.equal((await service.getVersion(continued.sessionId, continued.versionId)).isCurrent, true);
+  assert.equal((await current()).versionId, afterSaveAs.versionId);
+  assert.equal((await service.getPreview(continued.sessionId, continued.versionId)).versionId, continued.versionId);
   report.checks = { savedPreviewMatchesFile: true, sameEditorReused: true, automaticAgentReload: true,
     unsavedOverwriteBlocked: true, staleChoiceRejected: true, chosenAgentUnified: true,
-    chosenManualUnified: true, offlineSaveRecoveredOnce: true, saveAsFollowsActiveFile: true, originalSnapshotUnchanged: true };
+    chosenManualUnified: true, offlineSaveRecoveredOnce: true, saveAsFollowsActiveFile: true, originalSnapshotUnchanged: true,
+    exportedAttachmentUnchanged: true, continuedThroughExactFaceReference: true, staleReferenceRejected: true,
+    conversationsRemainIndependent: true, continuedModelReopened: true };
 } finally {
   await service.dispose(); await editorBridge?.close();
 }

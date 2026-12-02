@@ -1,4 +1,4 @@
-import { useEffect, useId, useState, useSyncExternalStore } from 'react';
+import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client';
 import type { InputActions, ReferenceInsert, TokenSpan } from '@deepseek-ai/dsh-client-ui-conversation/client';
@@ -10,11 +10,12 @@ import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
 import type {} from '@deepseek-ai/dsh-client-ui-renderer/client';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import type { GeometryReference, ModelVersion, PreviewScene, ModelCapabilities, ModelExport } from '../../contracts/src/index.js';
-import { ModelViewer } from '../../viewer/src/ModelViewer.js';
+import { ModelViewer, type ModelViewState } from '../../viewer/src/ModelViewer.js';
 import { CadIcon, useCadStyles } from '../../viewer/src/ui.js';
 import { modelAddress, parseModelAddress, parseReference, REFERENCE_SOURCE, referenceClipboard } from './references.js';
 import { modelTurnDefinition, type PublishedModel } from './turn-models.js';
-import { validatePreview } from './preview.js';
+import { PreviewCache } from './preview-cache.js';
+import { usePreviewVisibility } from './preview-visibility.js';
 import { WorkspaceState } from './workspace.js';
 import { historyModelsForTurn } from './history.js';
 import { displayedVersion, parseWorkingModelAddress, workingModelAddress, workingModelsForTurn } from './working-model.js';
@@ -57,6 +58,8 @@ interface ModelCardProps extends ComposerFace {
 export function ModelCard({ cad, model, expanded = false, binding = 'working', useInput, inputActions }: ModelCardProps) {
   useCadStyles();
   const conflictGroupId = useId();
+  const viewport = usePreviewVisibility();
+  const viewState = useRef<ModelViewState | null>(null);
   const [scene, setScene] = useState<PreviewScene | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -103,13 +106,14 @@ export function ModelCard({ cad, model, expanded = false, binding = 'working', u
     const abort = new AbortController();
     setScene(null);
     setFailure(null);
+    if (!viewport.visible) return () => abort.abort();
     cad.preview(versionId, abort.signal).then((result) => {
       if (!abort.signal.aborted) setScene(result);
     }).catch((error: unknown) => {
       if (!abort.signal.aborted) setFailure(error instanceof Error ? error.message : '模型预览加载失败');
     });
     return () => abort.abort();
-  }, [cad, versionId, attempt]);
+  }, [cad, versionId, attempt, viewport.visible]);
 
   const changeSelection = (next: GeometryReference[]) => {
     if (input.phase !== 'plain' && input.phase !== 'claimed') {
@@ -185,9 +189,12 @@ export function ModelCard({ cad, model, expanded = false, binding = 'working', u
       }}><CadIcon name={exporting ? 'spinner' : 'download'} size={14} />{exporting ? '正在导出…' : '下载文件'}</button>
       <button className="fc-button fc-button--quiet" type="button" disabled={exporting} onClick={() => setExportFormats(null)}>取消</button>
     </div>}
-    {failure ? <div role="alert" className="fc-state fc-state--error"><CadIcon name="alert" size={26} /><p>{failure}</p><button className="fc-button fc-button--outline" type="button" onClick={() => setAttempt((value) => value + 1)}>重试加载</button></div> : scene?.versionId === versionId ?
-      <ModelViewer scene={scene} selection={selected} onSelectionChange={changeSelection} selectionRemovalAvailable height={expanded ? 'min(65vh, 650px)' : 320} /> :
-      <div role="status" className="fc-state"><CadIcon name="spinner" size={24} /><p>正在加载模型…</p></div>}
+    <div ref={viewport.ref} className="fc-preview-slot" data-preview-state={!viewport.visible ? 'paused' : failure ? 'error' : scene?.versionId === versionId ? 'ready' : 'loading'}>
+      {!viewport.visible ? <div className="fc-state fc-preview-placeholder" style={{ height: viewport.height ?? (expanded ? 'calc(min(65vh, 650px) + 96px)' : 416) }}><CadIcon name="cube" size={25} /><p>滚动到这里即可查看模型</p></div> :
+        failure ? <div role="alert" className="fc-state fc-state--error fc-preview-placeholder" style={{ height: viewport.height ?? (expanded ? 'calc(min(65vh, 650px) + 96px)' : 416) }}><CadIcon name="alert" size={26} /><p>{failure}</p><button className="fc-button fc-button--outline" type="button" onClick={() => setAttempt((value) => value + 1)}>重试加载</button></div> : scene?.versionId === versionId ?
+          <ModelViewer key={versionId} scene={scene} selection={selected} onSelectionChange={changeSelection} selectionRemovalAvailable viewState={viewState} height={expanded ? 'min(65vh, 650px)' : 320} /> :
+          <div role="status" className="fc-state fc-preview-placeholder" style={{ height: viewport.height ?? (expanded ? 'calc(min(65vh, 650px) + 96px)' : 416) }}><CadIcon name="spinner" size={24} /><p>正在加载模型…</p></div>}
+    </div>
     {partDesign && <PartDetails key={versionId} design={partDesign} />}
     <p className="fc-footer" data-selected={selected.length > 0}><CadIcon name={selected.length ? 'check' : 'cursor'} size={14} />{selected.length ? `已引用 ${selected.length} 个几何对象。输入修改要求后发送。` : '点选零件、面或边，添加到当前对话引用。'}</p>
     {previousReferences.length > 0 && <p role="status" className="fc-message"><CadIcon name="info" size={14} /><span>输入框中有 {previousReferences.length} 个引用属于其他版本，不会自动替换为新几何。<button className="fc-button fc-button--quiet" type="button" onClick={() => cad.open(previousReferences[0]!.versionId)}>查看引用版本</button></span></p>}
@@ -208,6 +215,7 @@ export function ModelCard({ cad, model, expanded = false, binding = 'working', u
       }}><CadIcon name={choosing ? 'spinner' : 'check'} size={14} />{choosing ? '正在保存并同步…' : editor?.dirty && choice?.version.source === 'agent' ? '放弃未保存修改，保存 Agent 结果' : '保存所选结果'}</button>
     </fieldset>}
     {!snapshot && editorError && <p role="alert" className="fc-message fc-message--error"><CadIcon name="alert" size={14} />工作模型尚未同步：{editorError}</p>}
+    {history.error && <div role="alert" className="fc-message fc-message--error"><CadIcon name="alert" size={14} /><span>暂时无法确认最新保存状态，当前显示上次读取的版本。{history.error}</span><button className="fc-button fc-button--quiet" type="button" onClick={() => void cad.workspace.refresh()}>重新检查</button></div>}
     {notice && <p role="status" className="fc-message"><CadIcon name="info" size={14} />{notice}</p>}
   </section>;
 }
@@ -264,6 +272,7 @@ export function apply(ctx: Context): void {
   // Host and browser have different Connection faces under the same Cordis key.
   const connection = ctx.connection as unknown as ConnectionHandle;
   const composerSelection = installComposerSelection(ctx);
+  const previewCache = new PreviewCache();
   const sessions = new Map<string, SessionApi>();
   const sessionApi = (sessionId: string): SessionApi => {
     const previous = sessions.get(sessionId);
@@ -308,9 +317,11 @@ export function apply(ctx: Context): void {
       async edit(versionId) { await request('freecad/open-editor', { sessionId, versionId }); await workspace.refresh(); },
       async select(version, expectedCurrentVersionId, expectedEditorRevision) { await request('freecad/select-current', { sessionId, versionId: version.versionId, expectedCurrentVersionId, expectedEditorRevision }); await workspace.refresh(); },
       async preview(versionId, signal) {
-        const response = await connection.rpc.call('/api', 'freecad/preview', { sessionId, versionId }, signal);
-        if (!response.ok) throw new Error(response.error.message);
-        return validatePreview(response.value, versionId);
+        return previewCache.get(sessionId, versionId, async sharedSignal => {
+          const response = await connection.rpc.call('/api', 'freecad/preview', { sessionId, versionId }, sharedSignal);
+          if (!response.ok) throw new Error(response.error.message);
+          return response.value;
+        }, signal);
       },
       open(versionId, working = false, modelId) {
         const version = workspace.getSnapshot().versions.find(item => item.versionId === versionId);
@@ -377,5 +388,5 @@ export function apply(ctx: Context): void {
     name: 'sidebar.right.pane.tab', key: DRAWING_ID,
     inject: (sessionId) => ({ cad: sessionApi(String(sessionId)) }),
   }, DrawingSidebar)));
-  ctx.effect(() => () => { for (const session of sessions.values()) { session.workspace.dispose(); session.drawings.dispose(); } sessions.clear(); });
+  ctx.effect(() => () => { previewCache.dispose(); for (const session of sessions.values()) { session.workspace.dispose(); session.drawings.dispose(); } sessions.clear(); });
 }

@@ -125,7 +125,7 @@ try {
   await page.keyboard.press('Escape');
   if (!await page.getByText(title, { exact: true }).isVisible()) await page.getByText('未分组', { exact: true }).click();
   await page.getByText(title, { exact: true }).first().click();
-  const inline = page.locator('.fc-card[data-expanded="false"]').filter({ has: page.locator('canvas') });
+  const inline = page.locator('.fc-card[data-expanded="false"]');
   const noDock = async () => {
     await expect(page.getByRole('region', { name: 'FreeCAD 工作记录', exact: true })).toHaveCount(0);
     await expect(page.getByText(/FreeCAD · \d+ 个版本/)).toHaveCount(0);
@@ -143,6 +143,8 @@ try {
   const workingVersions = [report.edited, report.edited, report.enclosureEdited, report.enclosureEdited];
   for (const [index, version] of workingVersions.entries()) {
     const target = inline.nth(index);
+    await target.locator('.fc-preview-slot').scrollIntoViewIfNeeded();
+    await expect(target.locator('canvas')).toHaveCount(1);
     await expect(target.locator('.fc-version')).toHaveText(version.versionId.slice(0, 8));
     await expect(target).toHaveCount(1);
     await expect(target.locator('.fc-part-details')).not.toHaveAttribute('open');
@@ -158,11 +160,15 @@ try {
   // Historical versions remain available only through explicit message entry points.
   const oldEnclosure = inline.nth(2);
   await oldEnclosure.getByRole('button', { name: '此消息版本', exact: true }).click();
+  await oldEnclosure.locator('.fc-preview-slot').scrollIntoViewIfNeeded();
+  await expect(oldEnclosure.locator('canvas')).toHaveCount(1);
   await expect(oldEnclosure.locator('.fc-version')).toHaveText(report.enclosure.versionId.slice(0, 8));
   await oldEnclosure.locator('.fc-part-details summary').click(); await width(oldEnclosure, 80);
   await oldEnclosure.getByRole('button', { name: '返回工作模型', exact: true }).click();
   const historical = inline.nth(0);
   await historical.getByRole('button', { name: '此消息版本', exact: true }).click();
+  await historical.locator('.fc-preview-slot').scrollIntoViewIfNeeded();
+  await expect(historical.locator('canvas')).toHaveCount(1);
   await expect(historical.locator('.fc-meta')).toContainText('历史快照');
   await historical.locator('.fc-part-details summary').click(); await width(historical, 100);
   await historical.getByRole('button', { name: '放大预览', exact: true }).click();
@@ -203,6 +209,8 @@ try {
   assert.equal(bytes.length, exported.byteLength); assert.equal(sha256(bytes), exported.sha256);
   assert.equal(sha256(await readFile(sourcePath)), sourceHash);
   result.fixedHistoricalDownload = { versionId: exported.versionId, fileName: exported.fileName, sha256: exported.sha256, byteLength: exported.byteLength };
+  result.previewRequestsBeforeReload = Object.fromEntries(versions.map(version => [version.versionId, previews.filter(id => id === version.versionId).length]));
+  assert.ok(Object.values(result.previewRequestsBeforeReload).every(count => count === 1), 'each immutable scene is fetched once across cards and the sidebar');
   await page.reload({ waitUntil: 'networkidle' });
   await expect(inline).toHaveCount(4, { timeout: 20000 }); await noDock();
   await expect(inline.locator('.fc-version')).toHaveText(workingVersions.map(version => version.versionId.slice(0, 8)));

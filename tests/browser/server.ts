@@ -8,6 +8,16 @@ const drawingReport = resolve(root, process.env.DSH_DRAWING_REPORT ?? '.test-out
 const partsReport = resolve(root, process.env.DSH_PARTS_REPORT ?? '.test-output/parts-integration-latest.json');
 const server = createServer(async (request, response) => {
   try {
+    const benchmark = /^\/preview-benchmark(?:\/(small|medium|large))?\.json$/.exec(request.url ?? '');
+    if (benchmark) {
+      const report = JSON.parse(await readFile(resolve(root, '.test-output/preview-benchmark-latest.json'), 'utf8'));
+      if (report.passed !== true) throw new Error('请先运行真实 FreeCAD 预览性能基准');
+      const variant = benchmark[1] ? report.variants.find((item: { key: string }) => item.key === benchmark[1]) : undefined;
+      response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      response.end(variant ? await readFile(variant.previewPath) : JSON.stringify({ machine: report.machine,
+        variants: report.variants.map(({ key, label, version, metrics }: Record<string, unknown>) => ({ key, label, version, metrics })) }));
+      return;
+    }
     if (request.url === '/working-model-fixture.json') {
       const report = JSON.parse(await readFile(resolve(root, '.test-output/stage4-integration-latest.json'), 'utf8'));
       const variants = await Promise.all(['original', 'manual', 'agent'].map(async key => ({

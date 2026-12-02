@@ -128,7 +128,6 @@ try {
   const workingHeads = async versionId => {
     await expect(inline).toHaveCount(2, { timeout: 20000 });
     await expect(inline.locator('.fc-version')).toHaveText([versionId.slice(0, 8), versionId.slice(0, 8)]);
-    await expect(inline.locator('canvas')).toHaveCount(2);
   };
   await workingHeads(report.edited.versionId);
   await noDock();
@@ -137,10 +136,16 @@ try {
   // Legacy events without presentationTurn still recover their two original turns.
   // Both normal cards follow the one current file; no manual/candidate card is added.
   result.initialWorkingHeads = await inline.locator('.fc-version').allTextContents();
+  for (const card of [first, second]) {
+    await card.locator('.fc-preview-slot').scrollIntoViewIfNeeded();
+    await expect(card.locator('canvas')).toHaveCount(1);
+  }
   await expect(first.getByRole('group', { name: 'Agent 与手动修改发生冲突', exact: true })).toBeVisible();
   await first.getByRole('button', { name: '此消息版本', exact: true }).click();
   await expect(first.locator('.fc-version')).toHaveText(report.original.versionId.slice(0, 8));
   await expect(first.locator('.fc-meta')).toContainText('历史快照');
+  await first.locator('.fc-preview-slot').scrollIntoViewIfNeeded();
+  await expect(first.locator('canvas')).toHaveCount(1);
   await expect(first.getByRole('group', { name: 'Agent 与手动修改发生冲突', exact: true })).toHaveCount(0);
   await expect(second.locator('.fc-version')).toHaveText(report.edited.versionId.slice(0, 8));
   // Export the explicit history snapshot through authenticated RPC and a native download.
@@ -215,6 +220,9 @@ try {
   result.selectedReference = (await nativeReferences())[0];
   await page.screenshot({ path: join(runDir, 'history-reference.png'), fullPage: true });
   for (const version of [report.original, report.edited, report.historical]) assert.ok(previews.some(item => item.versionId === version.versionId && item.ok));
+  result.previewRequestsBeforeReload = Object.fromEntries([report.original, report.edited, report.historical].map(version =>
+    [version.versionId, previews.filter(item => item.versionId === version.versionId && item.ok).length]));
+  assert.ok(Object.values(result.previewRequestsBeforeReload).every(count => count === 1), 'working and historical views share each cached version request');
   await page.reload({ waitUntil: 'networkidle' });
   await workingHeads(report.historical.versionId); await noDock();
   await expect(page.getByRole('group', { name: 'Agent 与手动修改发生冲突', exact: true })).toHaveCount(0);

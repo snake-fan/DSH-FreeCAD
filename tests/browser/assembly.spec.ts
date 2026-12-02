@@ -29,16 +29,15 @@ async function pickInstance(page: Page, scene: PreviewScene, instancePath: strin
 }
 
 async function pixelAt(page: Page, point: { x: number; y: number }) {
-  return page.evaluate(async point => {
-    // Sample immediately after the renderer's animation frame, before the
-    // browser discards its non-preserved WebGL drawing buffer.
-    await new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
-    const source = document.querySelector('canvas')!;
-    const rect = source.getBoundingClientRect();
-    const copy = document.createElement('canvas'); copy.width = source.width; copy.height = source.height;
-    const ctx = copy.getContext('2d')!; ctx.drawImage(source, 0, 0);
-    return [...ctx.getImageData(Math.floor((point.x - rect.x) * source.width / rect.width), Math.floor((point.y - rect.y) * source.height / rect.height), 1, 1).data];
-  }, point);
+  // Read what the compositor shows. An idle, on-demand WebGL canvas may have
+  // discarded its drawing buffer while its last rendered image stays visible.
+  const screenshot = await page.screenshot({ clip: { x: Math.floor(point.x), y: Math.floor(point.y), width: 1, height: 1 } });
+  return page.evaluate(async encoded => {
+    const bitmap = await createImageBitmap(new Blob([Uint8Array.from(atob(encoded), value => value.charCodeAt(0))], { type: 'image/png' }));
+    const copy = document.createElement('canvas'); copy.width = copy.height = 1;
+    const ctx = copy.getContext('2d')!; ctx.drawImage(bitmap, 0, 0); bitmap.close();
+    return [...ctx.getImageData(0, 0, 1, 1).data];
+  }, screenshot.toString('base64'));
 }
 
 test('placed repeated parts pick and highlight the exact occurrence without a second transform', async ({ page, request }) => {
