@@ -28,7 +28,7 @@ export function CardAppearance() {
           if (query.has('previewFailure') && previewAttempts++ === 0) throw new Error('测试：预览暂时不可用');
           return scene;
         }, open: () => {}, edit: async () => {}, select: async () => {},
-          formats: async () => ({ importFormats: [], exportFormats: ['fcstd', 'step', 'stl'], operations: [] }), export: async () => {}, insert: () => false },
+          formats: async () => ({ importFormats: [], exportFormats: ['fcstd', 'step', 'stl'], operations: [] }), export: async () => {}, insert: () => false, updateSelection: async () => ({ ok: false }) },
         useInput: ((selector: (value: unknown) => unknown) => selector(input)) as ComponentProps<typeof ModelCard>['useInput'],
         inputActions: { captureInsertion: () => ({ start: 0, end: 0 }), persistDraft: () => {} } as unknown as ComponentProps<typeof ModelCard>['inputActions'],
       });

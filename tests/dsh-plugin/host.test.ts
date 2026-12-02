@@ -261,8 +261,8 @@ test('workspace mutations enforce owner authentication, exact session and explic
   const handler = createReadHandler(fakeService({
     openEditor: async (sessionId, versionId) => { seen.push(['edit', sessionId, versionId]); return { editId: 'e', sessionId, modelId: 'm', baseVersionId: versionId, expectedCurrentVersionId: versionId, advance: true, workspace: '/test', createdAt: 'now', state: 'open' }; },
     cancelJob: async (sessionId, jobId) => { seen.push(['cancel', sessionId, jobId]); return { cancelled: true }; },
-    selectCurrent: async (sessionId, versionId, expected) => {
-      seen.push(['select', sessionId, versionId, expected]);
+    selectCurrent: async (sessionId, versionId, expected, revision) => {
+      seen.push(['select', sessionId, versionId, expected, revision]);
       if (expected !== 'version-current') throw new Error('Current version changed. Refresh before choosing.');
       return version;
     },
@@ -279,7 +279,12 @@ test('workspace mutations enforce owner authentication, exact session and explic
   assert.equal((await handler('freecad/select-current', { sessionId: 's', versionId: 'v' }, signal, owner)).ok, false);
   assert.equal((await handler('freecad/select-current', { sessionId: 's', versionId: 'v', expectedCurrentVersionId: 'stale' }, signal, owner)).ok, false);
   assert.equal((await handler('freecad/select-current', { sessionId: 's', versionId: 'v', expectedCurrentVersionId: 'version-current' }, signal, owner)).ok, true);
-  assert.deepEqual(seen, [['edit', 's', 'v'], ['cancel', 's', 'j'], ['select', 's', 'v', 'stale'], ['select', 's', 'v', 'version-current']]);
+  for (const revision of [-1, 1.5, '2', null]) {
+    assert.equal((await handler('freecad/select-current', { sessionId: 's', versionId: 'v', expectedCurrentVersionId: 'version-current', expectedEditorRevision: revision }, signal, owner)).ok, false);
+  }
+  assert.equal((await handler('freecad/select-current', { sessionId: 's', versionId: 'v', expectedCurrentVersionId: 'version-current', expectedEditorRevision: 7 }, signal, owner)).ok, true);
+  assert.deepEqual(seen, [['edit', 's', 'v'], ['cancel', 's', 'j'], ['select', 's', 'v', 'stale', undefined],
+    ['select', 's', 'v', 'version-current', undefined], ['select', 's', 'v', 'version-current', 7]]);
 });
 
 test('workspace read events validate cursors and preserve session scoping', async () => {

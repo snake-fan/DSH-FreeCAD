@@ -19,7 +19,7 @@ export interface FreeCadWorkspaceService extends FreeCadReadService {
   listJobs(sessionId: string): JobRecord[] | Promise<JobRecord[]>;
   listEvents(sessionId: string, afterSequence?: number): ModelEvent[] | Promise<ModelEvent[]>;
   cancelJob(sessionId: string, jobId: string): unknown | Promise<unknown>;
-  selectCurrent(sessionId: string, versionId: string, expectedCurrentVersionId: string | null): ModelVersion | Promise<ModelVersion>;
+  selectCurrent(sessionId: string, versionId: string, expectedCurrentVersionId: string | null, expectedEditorRevision?: number): ModelVersion | Promise<ModelVersion>;
 }
 
 export interface FreeCadExportService {
@@ -98,7 +98,9 @@ export function createReadHandler(service: FreeCadReadService & Partial<FreeCadW
         // The client must explicitly submit the baseline it showed to the user.
         // Missing or stale baselines cannot silently overwrite a newer choice.
         const expected = args.expectedCurrentVersionId === null ? null : readId(args.expectedCurrentVersionId, 'expectedCurrentVersionId');
-        value = await service.selectCurrent(readId(args.sessionId, 'sessionId'), readId(args.versionId, 'versionId'), expected);
+        const revision = args.expectedEditorRevision;
+        if (revision !== undefined && (!Number.isSafeInteger(revision) || Number(revision) < 0)) throw new Error('expectedEditorRevision must be a non-negative integer.');
+        value = await service.selectCurrent(readId(args.sessionId, 'sessionId'), readId(args.versionId, 'versionId'), expected, revision as number | undefined);
       } else if (endpoint === 'freecad/export' && service.exportModel) {
         const exported = await service.exportModel({ sessionId: readId(args.sessionId, 'sessionId'),
           versionId: readId(args.versionId, 'versionId'), format: readId(args.format, 'format'), signal });

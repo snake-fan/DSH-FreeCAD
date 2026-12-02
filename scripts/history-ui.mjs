@@ -8,7 +8,7 @@ import { resolve, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
-import { chromium } from '@playwright/test';
+import { chromium, expect } from '@playwright/test';
 import { VersionStore } from '../packages/core/src/store.ts';
 const cwd = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const packagePath = process.argv[2] && resolve(process.argv[2]);
@@ -26,6 +26,8 @@ await copyFile(join(report.dataDir, 'models.sqlite'), join(dataDir, 'models.sqli
 const sessionId = 'freecad-history-ui-fixture';
 const db = new DatabaseSync(join(dataDir, 'models.sqlite'));
 db.prepare('UPDATE models SET session_id=?').run(sessionId);
+db.prepare('UPDATE jobs SET session_id=?').run(sessionId);
+if (db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='model_events'").get()) db.prepare('UPDATE model_events SET session_id=?').run(sessionId);
 for (const row of db.prepare('SELECT id,payload FROM versions').all()) {
   const value = JSON.parse(row.payload);
   value.sessionId = sessionId;
@@ -37,6 +39,7 @@ for (const row of db.prepare('SELECT id,payload FROM versions').all()) {
 db.close();
 const workspaceStore = new VersionStore(dataDir);
 try {
+  workspaceStore.db.prepare('DELETE FROM model_events').run();
   for (const item of workspaceStore.list(sessionId)) {
     workspaceStore.db.prepare('INSERT OR IGNORE INTO model_events (event_id, kind, session_id, model_id, version_id, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(`version:${item.versionId}`, 'version', sessionId, item.modelId, item.versionId, item.createdAt);
   }
@@ -54,9 +57,13 @@ const fixtureResult = join(runDir, 'fixture-result.json');
 await writeFile(configPath, JSON.stringify({ cwd, reportPath, sessionId, title, fixtureResult }, null, 2));
 const env = { ...process.env, DSH_HOME: home, DSH_FREECAD_DATA_DIR: dataDir, DSH_FREECAD_UI_FIXTURE: configPath,
   ...(report.executable ? { DSH_FREECAD_EXECUTABLE: report.executable } : {}) };
+const desktop = process.env.DSH_TEST_DESKTOP === '1';
+const executable = desktop ? '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness' : 'dsh';
+const prefix = desktop ? ['/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js'] : [];
+if (desktop) env.ELECTRON_RUN_AS_NODE = '1';
 async function command(args, filename) {
   const log = createWriteStream(join(runDir, filename));
-  const child = spawn('dsh', args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(executable, [...prefix, ...args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
   child.stdout.pipe(log, { end: false }); child.stderr.pipe(log, { end: false });
   const [code] = await once(child, 'exit'); log.end();
   assert.equal(code, 0, `dsh ${args.join(' ')} failed; inspect ${filename}`);
@@ -64,14 +71,15 @@ async function command(args, filename) {
 console.log(`Isolated run: ${runDir}`);
 await command(['--profile', 'web', '--help'], 'help.log');
 await command(['plugin', '--profile', 'web', 'add', packagePath], 'install.log');
-const patch = [{ id: 'ui-settings-models', config: { credentialOnboarding: false } }, { insert: [{ id: 'freecad-ui-fixture', name: join(cwd, 'tests/dsh-plugin/web-fixture.mjs') }] }];
+await command(['plugin', '--profile', 'web', 'add', join(cwd, 'tests/dsh-plugin/selection-fixture')], 'fixture-install.log');
+const patch = [...(!desktop ? [{ id: 'ui-settings-models', config: { credentialOnboarding: false } }] : []), { insert: [{ id: 'freecad-ui-fixture', name: join(cwd, 'tests/dsh-plugin/web-fixture.mjs') }] }];
 await writeFile(join(home, 'profiles/web/cordis.patch.yml'), JSON.stringify(patch, null, 2));
 let server, browser, page;
-const errors = [], previews = [], resources = [];
-const result = { runDir, packagePath, fixture: 'real CAD versions replayed without LLM; manual/conflict status seeded for UI acceptance only', sessionId, expectedVersions: [report.original.versionId, report.historical.versionId, report.edited.versionId] };
+const errors = [], previews = [], resources = [], exports = [];
+const result = { runDir, packagePath, host: desktop ? 'installed Desktop runtime (isolated web profile)' : 'global CLI (isolated web profile)', fixture: 'real CAD versions replayed without LLM; manual/conflict status seeded for UI acceptance only', sessionId, expectedVersions: [report.original.versionId, report.historical.versionId, report.edited.versionId] };
 try {
   const log = createWriteStream(join(runDir, 'server.log'));
-  server = spawn('dsh', ['--profile', 'web', '--host', '127.0.0.1', '--port', '0', '--no-open'], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+  server = spawn(executable, [...prefix, '--profile', 'web', '--host', '127.0.0.1', '--port', '0', '--no-open'], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let output = '';
   for (const stream of [server.stdout, server.stderr]) { stream.pipe(log, { end: false }); stream.on('data', data => { output += data.toString(); }); }
   server.once('exit', () => log.end());
@@ -87,6 +95,7 @@ try {
   browser = await chromium.launch({ headless: true, ...(process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : process.platform === 'darwin' ? { executablePath: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome' } : {}) });
   const context = await browser.newContext({ viewport: { width: 1560, height: 1200 } });
   page = await context.newPage();
+  page.setDefaultTimeout(20000);
   page.on('pageerror', error => errors.push(error.message));
   page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
   page.on('response', async response => {
@@ -95,98 +104,134 @@ try {
       const body = await response.json().catch(() => null);
       previews.push({ status: response.status(), versionId: body?.result?.value?.versionId, ok: body?.result?.ok });
     }
+    if (new URL(response.url()).pathname === '/api/freecad/export') {
+      const body = await response.json().catch(() => null);
+      exports.push({ request: response.request().postDataJSON()?.payload, response: body?.result });
+    }
   });
   await page.goto(launchUrl, { waitUntil: 'networkidle' });
   if (await page.getByRole('button', { name: '继续', exact: true }).isVisible()) {
     await page.getByRole('button', { name: '继续', exact: true }).click();
     await page.getByRole('button', { name: '继续', exact: true }).waitFor({ state: 'hidden', timeout: 10000 });
   }
+  if (desktop) await page.getByText('开始使用', { exact: true }).waitFor({ timeout: 3000 }).catch(() => {});
   await page.keyboard.press('Escape');
   if (!await page.getByText(title, { exact: true }).isVisible()) await page.getByText('未分组', { exact: true }).click();
   await page.getByText(title, { exact: true }).first().click();
-  const card = versionId => page.locator('section[aria-label]').filter({ hasText: `固定版本 ${versionId.slice(0, 8)}` }).filter({ has: page.locator('canvas') }).first();
+  const inline = page.locator('.fc-card[data-expanded="false"]');
+  const first = inline.nth(0), second = inline.nth(1);
   const noDock = async () => {
-    assert.equal(await page.getByRole('region', { name: 'FreeCAD 工作记录', exact: true }).count(), 0, 'removed workspace panel must not return');
-    assert.equal(await page.getByText(/FreeCAD · \d+ 个版本/).count(), 0, 'no aggregate version index');
-    assert.equal(await page.getByText('FreeCAD 任务 · 已完成', { exact: true }).count(), 0, 'no duplicate task summary');
+    await expect(page.getByRole('region', { name: 'FreeCAD 工作记录', exact: true })).toHaveCount(0);
+    await expect(page.getByText(/FreeCAD · \d+ 个版本/)).toHaveCount(0);
+    await expect(page.getByText('FreeCAD 任务 · 已完成', { exact: true })).toHaveCount(0);
   };
-  await page.waitForFunction(() => document.querySelectorAll('canvas').length === 3, undefined, { timeout: 20000 });
-  result.cardsIncludingManual = await page.getByRole('button', { name: '放大预览', exact: true }).count();
-  assert.equal(result.cardsIncludingManual, 3, 'two fixed transcript versions plus one manual/recovered history card');
+  const workingHeads = async versionId => {
+    await expect(inline).toHaveCount(2, { timeout: 20000 });
+    await expect(inline.locator('.fc-version')).toHaveText([versionId.slice(0, 8), versionId.slice(0, 8)]);
+    await expect(inline.locator('canvas')).toHaveCount(2);
+  };
+  await workingHeads(report.edited.versionId);
   await noDock();
+  result.workingCardsWithoutManualAppend = 2;
   result.workspacePanelRemoved = true;
-  result.manualHistoryCard = await card(report.historical.versionId).innerText();
-  assert.match(result.manualHistoryCard, /人工保存/);
-  // Old data has no presentationTurn; the manual version must resolve via its parent.
-  const order = await page.getByRole('region', { name: report.original.title, exact: true }).filter({ has: page.locator('button', { hasText: '放大预览' }) }).evaluateAll(elements => elements.map(element => element.innerText.match(/固定版本\s+([a-f0-9]+)/)?.[1]).filter(Boolean));
-  assert.deepEqual(order, [report.original.versionId, report.historical.versionId, report.edited.versionId].map(id => id.slice(0, 8)));
-  result.cardOrder = order;
-  // Export an exact historical version through the real authenticated RPC and
-  // browser download flow. CAD runs in an isolated profile, never the user's.
-  const exportCard = card(report.original.versionId);
-  await exportCard.getByRole('button', { name: '导出', exact: true }).click();
-  await exportCard.getByLabel('导出格式', { exact: true }).waitFor({ timeout: 60000 });
-  await exportCard.getByLabel('导出格式', { exact: true }).selectOption('fcstd');
+  // Legacy events without presentationTurn still recover their two original turns.
+  // Both normal cards follow the one current file; no manual/candidate card is added.
+  result.initialWorkingHeads = await inline.locator('.fc-version').allTextContents();
+  await expect(first.getByRole('group', { name: 'Agent 与手动修改发生冲突', exact: true })).toBeVisible();
+  await first.getByRole('button', { name: '此消息版本', exact: true }).click();
+  await expect(first.locator('.fc-version')).toHaveText(report.original.versionId.slice(0, 8));
+  await expect(first.locator('.fc-meta')).toContainText('历史快照');
+  await expect(first.getByRole('group', { name: 'Agent 与手动修改发生冲突', exact: true })).toHaveCount(0);
+  await expect(second.locator('.fc-version')).toHaveText(report.edited.versionId.slice(0, 8));
+  // Export the explicit history snapshot through authenticated RPC and a native download.
+  const sourcePath = join(dataDir, 'versions', report.original.versionId, 'model.FCStd');
+  const hash = bytes => createHash('sha256').update(bytes).digest('hex');
+  const sourceHash = hash(await readFile(sourcePath));
+  await first.getByRole('button', { name: '导出', exact: true }).click();
+  await first.getByLabel('导出格式', { exact: true }).waitFor({ timeout: 60000 });
+  await first.getByLabel('导出格式', { exact: true }).selectOption('fcstd');
   const downloadEvent = page.waitForEvent('download', { timeout: 60000 });
-  await exportCard.getByRole('button', { name: '下载文件', exact: true }).click();
+  await first.getByRole('button', { name: '下载文件', exact: true }).click();
   const download = await downloadEvent;
   const downloadPath = join(runDir, download.suggestedFilename());
   await download.saveAs(downloadPath);
   const downloadBytes = await readFile(downloadPath);
-  assert.equal(downloadBytes.subarray(0, 2).toString(), 'PK', 'FCStd download must be a zip document');
-  assert.ok(download.suggestedFilename().includes(report.original.versionId.slice(0, 8)), 'download identifies the selected historical version');
+  assert.equal(downloadBytes.subarray(0, 2).toString(), 'PK');
+  assert.ok(download.suggestedFilename().includes(report.original.versionId.slice(0, 8)));
+  await expect.poll(() => exports.length).toBe(1);
+  assert.equal(exports[0].request.versionId, report.original.versionId);
+  assert.equal(exports[0].request.sessionId, sessionId);
+  assert.equal(exports[0].response.ok, true);
+  assert.equal(exports[0].response.value.versionId, report.original.versionId);
+  assert.equal(exports[0].response.value.sha256, hash(downloadBytes));
+  assert.equal(exports[0].response.value.byteLength, downloadBytes.length);
+  assert.equal(hash(await readFile(sourcePath)), sourceHash, 'export leaves the immutable source unchanged');
   result.exportDownload = { fileName: download.suggestedFilename(), bytes: downloadBytes.length,
     sha256: createHash('sha256').update(downloadBytes).digest('hex'), versionId: report.original.versionId };
-  await card(report.historical.versionId).scrollIntoViewIfNeeded();
-  await page.screenshot({ path: join(runDir, 'history-manual.png'), fullPage: true });
-  await card(report.historical.versionId).locator('canvas').screenshot({ path: join(runDir, 'manual-preview.png') });
-  // A stale or omitted current baseline is never silently accepted by the owner route.
+  await first.getByRole('button', { name: '返回工作模型', exact: true }).click();
+  await workingHeads(report.edited.versionId);
+  // An opened work pane must follow the same choice instead of pinning the old head.
+  await second.getByRole('button', { name: '放大预览', exact: true }).click();
+  const expanded = page.locator('.fc-card[data-expanded="true"]');
+  await expect(expanded.locator('canvas')).toHaveCount(1);
+  await expect(expanded.locator('.fc-version')).toHaveText(report.edited.versionId.slice(0, 8));
+  await page.waitForTimeout(700);
+  await expanded.locator('canvas').click({ position: { x: 8, y: 8 } });
+  const canvasBox = await expanded.locator('canvas').boundingBox(); assert.ok(canvasBox);
+  await expanded.locator('canvas').click({ position: { x: canvasBox.width * 0.4, y: canvasBox.height * 0.4 } });
+  await expect(expanded.locator('.fc-footer')).toContainText('已引用 1 个');
+  const nativeReferences = () => page.evaluate(() => window.__freecadSelectionTest.state().occurrences.filter(item => item.source === 'freecad').map(item => JSON.parse(item.ref)));
+  assert.equal((await nativeReferences())[0].versionId, report.edited.versionId);
   const invalid = await page.evaluate(async ({ sessionId, versionId }) => {
     const response = await fetch('/api/freecad/select-current', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ type: 'client-request', rpcId: 'ui-stale-baseline', method: 'freecad/select-current', payload: { sessionId, versionId, expectedCurrentVersionId: 'stale-fixture-version' } }) });
     return response.json();
   }, { sessionId, versionId: report.historical.versionId });
-  assert.equal(invalid.result.ok, false);
-  result.staleBaselineRejected = true;
-  // The explicit conflict action belongs to the actual model card, not an index.
-  await card(report.historical.versionId).getByRole('button', { name: '使用这个版本', exact: true }).click();
-  await card(report.historical.versionId).getByRole('button', { name: '确认使用此版本', exact: true }).click();
-  await card(report.historical.versionId).getByText('当前版本', { exact: false }).waitFor({ timeout: 10000 });
-  result.explicitManualVersionSelected = true;
-  assert.equal(await page.getByRole('button', { name: '使用这个版本', exact: true }).count(), 0, 'resolved conflicts must not leave permanent chooser controls');
-  await card(report.historical.versionId).getByRole('button', { name: '放大预览', exact: true }).click();
-  await page.waitForFunction(() => {
-    const canvases = [...document.querySelectorAll('canvas')];
-    const box = canvases.at(-1)?.getBoundingClientRect();
-    return canvases.length === 4 && box && box.width > 250 && box.right <= window.innerWidth && box.left > 0;
-  });
-  await page.waitForTimeout(700);
+  assert.equal(invalid.result.ok, false); result.staleBaselineRejected = true;
+  const choice = expanded.getByRole('group', { name: 'Agent 与手动修改发生冲突', exact: true });
+  await choice.getByRole('radio', { name: /手动修改/ }).check();
+  await page.screenshot({ path: join(runDir, 'history-conflict.png'), fullPage: true });
+  await choice.getByRole('button', { name: '保存所选结果', exact: true }).click();
+  await workingHeads(report.historical.versionId);
+  await expect(expanded.locator('.fc-version')).toHaveText(report.historical.versionId.slice(0, 8));
+  await expect(page.getByRole('group', { name: 'Agent 与手动修改发生冲突', exact: true })).toHaveCount(0);
+  await expect(expanded.locator('.fc-footer')).not.toContainText('已引用');
+  await expect(expanded.getByText('输入框中有 1 个引用属于其他版本', { exact: false })).toBeVisible();
+  assert.equal((await nativeReferences())[0].versionId, report.edited.versionId, 'saving the choice must never rewrite an existing reference');
+  result.explicitManualChoiceUpdatesAllWorkingPreviews = true;
+  result.oldReferenceKeptImmutable = true;
   await page.screenshot({ path: join(runDir, 'history-expanded.png'), fullPage: true });
-  const expandedCanvas = page.locator('canvas').last();
-  const box = await expandedCanvas.boundingBox();
-  assert.ok(box);
-  await expandedCanvas.click({ position: { x: box.width * 0.4, y: box.height * 0.4 } });
-  await page.getByText('已引用 1 个几何对象。输入修改要求后发送。', { exact: true }).last().waitFor();
-  const editor = page.locator('[contenteditable="true"]').first();
-  result.selectedReference = await editor.innerText();
-  assert.match(result.selectedReference, /MountingHole.*Face/);
+  await expanded.getByRole('button', { name: '查看引用版本', exact: true }).click();
+  await expect(expanded.locator('.fc-version')).toHaveText(report.edited.versionId.slice(0, 8));
+  await expect(expanded.locator('.fc-meta')).toContainText('历史快照');
+  await expect(expanded.locator('.fc-footer')).toContainText('已引用 1 个');
+  result.referenceOpensHistoricalSnapshot = true;
+  await expanded.getByRole('button', { name: '返回工作模型', exact: true }).click();
+  await expect(expanded.locator('.fc-version')).toHaveText(report.historical.versionId.slice(0, 8));
+  await page.waitForTimeout(300);
+  const updatedBox = await expanded.locator('canvas').boundingBox(); assert.ok(updatedBox);
+  await expanded.locator('canvas').click({ position: { x: updatedBox.width * 0.4, y: updatedBox.height * 0.4 } });
+  await expect(expanded.locator('.fc-footer')).toContainText('已引用 1 个');
+  assert.equal((await nativeReferences())[0].versionId, report.historical.versionId);
+  result.selectedReference = (await nativeReferences())[0];
   await page.screenshot({ path: join(runDir, 'history-reference.png'), fullPage: true });
-  assert.ok(previews.some(item => item.versionId === report.original.versionId && item.ok));
-  assert.ok(previews.some(item => item.versionId === report.edited.versionId && item.ok));
-  assert.ok(previews.some(item => item.versionId === report.historical.versionId && item.ok));
+  for (const version of [report.original, report.edited, report.historical]) assert.ok(previews.some(item => item.versionId === version.versionId && item.ok));
   await page.reload({ waitUntil: 'networkidle' });
-  await page.getByRole('button', { name: '放大预览', exact: true }).last().waitFor({ timeout: 15000 });
-  await page.waitForFunction(() => document.querySelectorAll('canvas').length >= 3);
-  result.reloadedCards = await page.getByRole('button', { name: '放大预览', exact: true }).count();
-  assert.equal(result.reloadedCards, 3, 'reload must not duplicate transcript cards or restored manual results');
-  await noDock();
-  await card(report.historical.versionId).getByText('当前版本', { exact: false }).waitFor({ timeout: 10000 });
+  await workingHeads(report.historical.versionId); await noDock();
+  await expect(page.getByRole('group', { name: 'Agent 与手动修改发生冲突', exact: true })).toHaveCount(0);
+  await first.getByRole('button', { name: '此消息版本', exact: true }).click();
+  await expect(first.locator('.fc-version')).toHaveText(report.original.versionId.slice(0, 8));
+  await first.getByRole('button', { name: '返回工作模型', exact: true }).click();
+  await workingHeads(report.historical.versionId);
   await page.screenshot({ path: join(runDir, 'history-reloaded.png'), fullPage: true });
   await page.getByRole('button', { name: /新(建)?会话/ }).first().click();
+  if (desktop) {
+    await page.getByText('开始使用', { exact: true }).waitFor({ timeout: 2000 }).catch(() => {});
+    await page.keyboard.press('Escape');
+  }
   await page.getByText(title, { exact: true }).first().click();
-  await page.getByRole('button', { name: '放大预览', exact: true }).last().waitFor({ timeout: 15000 });
-  await noDock();
-  result.returnedCards = await page.getByRole('button', { name: '放大预览', exact: true }).count();
-  assert.equal(result.returnedCards, 3, 'returning to the conversation must not lose or duplicate manual history cards');
+  await workingHeads(report.historical.versionId); await noDock();
+  await expect(page.getByRole('group', { name: 'Agent 与手动修改发生冲突', exact: true })).toHaveCount(0);
+  result.persistedChoiceAndHistoricalEntriesWithoutDuplicateCards = true;
   result.fixtureResult = JSON.parse(await readFile(fixtureResult, 'utf8'));
   assert.equal(result.fixtureResult.toolSchemas.length, 18);
   assert.deepEqual(errors, []);
@@ -200,7 +245,7 @@ try {
   }
   throw error;
 } finally {
-  result.errors = errors; result.previews = previews; result.resources = resources;
+  result.errors = errors; result.previews = previews; result.resources = resources; result.exports = exports;
   await writeFile(join(runDir, 'result.json'), JSON.stringify(result, null, 2));
   if (result.passed) { await mkdir(join(cwd, '.test-output'), { recursive: true }); await writeFile(join(cwd, '.test-output/history-ui-latest.json'), JSON.stringify(result, null, 2)); }
   await browser?.close();

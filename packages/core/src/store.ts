@@ -46,6 +46,15 @@ export interface EditorRecord {
   state: 'opening' | 'open' | 'closed' | 'error';
   lastError?: string;
   lastSaveId?: string;
+  /** Version last loaded into the live GUI; manual snapshot lineage may advance independently. */
+  loadedVersionId?: string;
+  revision?: number;
+  dirty?: boolean;
+  modelSha256?: string;
+  pendingSync?: {
+    commandId: string; versionId: string; expectedCurrentVersionId: string | null;
+    expectedRevision: number; automatic: boolean; expiresAt: string;
+  };
 }
 
 export interface ModelEvent {
@@ -65,6 +74,10 @@ export interface PublishContext {
   saveId?: string;
   /** Internal replay of an intact, durably renamed publication; never a caller retry. */
   recovery?: boolean;
+  /** Keep the result pending until the user-owned editor has acknowledged it. */
+  forceConflict?: boolean;
+  /** An older GUI snapshot can survive a later reload; retain it without moving the live editor base. */
+  staleEditorSave?: boolean;
 }
 
 export interface SaveResult {
@@ -73,7 +86,8 @@ export interface SaveResult {
 }
 
 type JobDetails = Pick<JobRecord, 'modelId' | 'operation' | 'phase'> & { baseVersionId?: string | null; attempt?: number };
-type EditorPatch = Partial<Pick<EditorRecord, 'baseVersionId' | 'expectedCurrentVersionId' | 'advance' | 'state' | 'lastError' | 'lastSaveId'>>;
+type EditorPatch = Partial<Pick<EditorRecord, 'baseVersionId' | 'expectedCurrentVersionId' | 'advance' | 'state' | 'lastError' | 'lastSaveId'
+  | 'loadedVersionId' | 'revision' | 'dirty' | 'modelSha256' | 'pendingSync'>>;
 
 export class VersionStore {
   readonly db: DatabaseSync;
@@ -293,12 +307,12 @@ export class VersionStore {
           this.db.exec('COMMIT');
           return this.publicVersion(existing);
         }
-        if (editor.baseVersionId !== version.parentVersionId) throw new Error('Manual save base version changed before publication');
+        if (!context.staleEditorSave && editor.baseVersionId !== version.parentVersionId) throw new Error('Manual save base version changed before publication');
       }
       if (context.jobId) this.assertPublishJob(context.jobId, version, context.recovery);
       this.db.prepare('INSERT OR IGNORE INTO models VALUES (?, ?, NULL)').run(version.modelId, version.sessionId);
-      let publication: StoredVersion['publication'] = 'branch';
-      if (advance) {
+      let publication: StoredVersion['publication'] = context.forceConflict ? 'conflict' : 'branch';
+      if (advance && !context.forceConflict) {
         const result = this.db.prepare('UPDATE models SET current_version_id=? WHERE id=? AND session_id=? AND current_version_id IS ?')
           .run(version.versionId, version.modelId, version.sessionId, expectedCurrent);
         publication = result.changes === 1 ? 'current' : 'conflict';
@@ -310,7 +324,7 @@ export class VersionStore {
         this.db.prepare('INSERT INTO processed_saves (edit_id, save_id, version_id, error) VALUES (?, ?, ?, NULL)')
           .run(editor.editId, context.saveId, version.versionId);
         this.updateEditor(version.sessionId, editor.editId, {
-          baseVersionId: version.versionId, lastSaveId: context.saveId, lastError: undefined,
+          ...(!context.staleEditorSave ? { baseVersionId: version.versionId } : {}), lastSaveId: context.saveId, lastError: undefined,
           expectedCurrentVersionId: publication === 'current' ? version.versionId : editor.expectedCurrentVersionId,
           state: editor.state === 'closed' ? 'closed' : 'open',
         });
@@ -360,6 +374,30 @@ export class VersionStore {
     } catch (error) { this.db.exec('ROLLBACK'); throw error; }
   }
 
+  /** Complete the file-mailbox handshake and the working-head move in one durable transaction. */
+  completeEditorSync(sessionId: string, editId: string, commandId: string, revision: number, modelSha256: string): ModelVersion {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const editor = this.getEditor(sessionId, editId), pending = editor.pendingSync;
+      if (!pending || pending.commandId !== commandId) throw new Error('Editor synchronization intent changed');
+      const version = this.get(sessionId, pending.versionId);
+      if (this.current(sessionId, version.modelId) !== pending.expectedCurrentVersionId) throw new Error('Current version changed while FreeCAD was synchronizing; resolve the saved conflict before continuing');
+      if (version.modelSha256 !== modelSha256 || revision <= pending.expectedRevision) throw new Error('FreeCAD synchronization receipt does not match the saved model');
+      this.db.prepare('UPDATE models SET current_version_id=? WHERE id=? AND session_id=?')
+        .run(version.versionId, version.modelId, sessionId);
+      this.addEvent('current', version, randomUUID());
+      if (pending.automatic) {
+        version.publication = 'current';
+        this.db.prepare('UPDATE versions SET payload=? WHERE id=?').run(JSON.stringify(version), version.versionId);
+      }
+      this.updateEditor(sessionId, editId, { baseVersionId: version.versionId, loadedVersionId: version.versionId,
+        expectedCurrentVersionId: version.versionId, advance: true, revision, dirty: false, modelSha256,
+        pendingSync: undefined, lastError: undefined });
+      this.db.exec('COMMIT');
+      return this.publicVersion(version);
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+
   private addEvent(kind: ModelEvent['kind'], version: StoredVersion, eventId: string): void {
     this.db.prepare('INSERT INTO model_events (event_id, kind, session_id, model_id, version_id, created_at) VALUES (?, ?, ?, ?, ?, ?)')
       .run(eventId, kind, version.sessionId, version.modelId, version.versionId, new Date().toISOString());
@@ -397,7 +435,8 @@ export class VersionStore {
     const current = this.getEditor(sessionId, editId);
     // Explicit allowlist: identity and workspace cannot be redirected by an untrusted patch.
     const updated = { ...current };
-    const keys = ['baseVersionId', 'expectedCurrentVersionId', 'advance', 'state', 'lastError', 'lastSaveId'] as const;
+    const keys = ['baseVersionId', 'expectedCurrentVersionId', 'advance', 'state', 'lastError', 'lastSaveId',
+      'loadedVersionId', 'revision', 'dirty', 'modelSha256', 'pendingSync'] as const;
     for (const key of keys) if (Object.hasOwn(patch, key)) Object.assign(updated, { [key]: patch[key] });
     this.validateEditor(updated);
     this.db.prepare('UPDATE editors SET payload=? WHERE id=? AND session_id=?').run(JSON.stringify(updated), editId, sessionId);
@@ -410,6 +449,13 @@ export class VersionStore {
     if (editor.expectedCurrentVersionId !== null && this.get(editor.sessionId, editor.expectedCurrentVersionId).modelId !== editor.modelId) {
       throw new Error('Editor expected current belongs to another model');
     }
+    if (editor.loadedVersionId !== undefined && this.get(editor.sessionId, editor.loadedVersionId).modelId !== editor.modelId) throw new Error('Loaded editor version belongs to another model');
+    if (editor.revision !== undefined && (!Number.isSafeInteger(editor.revision) || editor.revision < 0)) throw new Error('Invalid editor revision');
+    if (editor.dirty !== undefined && typeof editor.dirty !== 'boolean') throw new Error('Invalid editor dirty state');
+    if (editor.modelSha256 !== undefined && !/^[a-f0-9]{64}$/.test(editor.modelSha256)) throw new Error('Invalid editor model digest');
+    if (editor.pendingSync && (this.get(editor.sessionId, editor.pendingSync.versionId).modelId !== editor.modelId
+      || !Number.isSafeInteger(editor.pendingSync.expectedRevision) || editor.pendingSync.expectedRevision < 0
+      || !Number.isFinite(Date.parse(editor.pendingSync.expiresAt)))) throw new Error('Invalid pending editor synchronization');
     if (!editor.editId || !editor.workspace || !editor.createdAt || typeof editor.advance !== 'boolean'
       || !['opening', 'open', 'closed', 'error'].includes(editor.state)) throw new Error('Invalid editor record');
   }
@@ -464,7 +510,7 @@ export class VersionStore {
     return { ...visible, ...resolution, isCurrent: this.current(version.sessionId, version.modelId) === version.versionId };
   }
 
-  private hasUnresolvedConflict(modelId: string): boolean {
+  hasUnresolvedConflict(modelId: string): boolean {
     return Boolean(this.db.prepare(`SELECT 1 FROM versions v JOIN model_events e
       ON e.version_id=v.id AND e.kind='version'
       WHERE v.model_id=? AND json_extract(v.payload, '$.publication')='conflict'

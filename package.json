@@ -58,7 +58,8 @@
     "test:stage5": "tsx scripts/stage5-integration.ts --no-manual",
     "test:stage6": "tsx scripts/stage6-integration.ts",
     "test:stage7": "tsx scripts/stage7-integration.ts",
-    "test:parts": "tsx scripts/parts-integration.ts"
+    "test:parts": "tsx scripts/parts-integration.ts",
+    "test:working-model": "tsx scripts/working-model-integration.ts"
   },
   "dependencies": {
     "@deepseek-ai/schemastery": "~3.19.0",

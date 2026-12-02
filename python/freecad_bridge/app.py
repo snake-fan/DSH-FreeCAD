@@ -2,13 +2,16 @@
 
 import os
 import platform
+import shutil
 from pathlib import Path
 
 from . import PROTOCOL_VERSION
 from .model import ModelController
-from .manual import ManualSaveObserver
+from .manual import ManualSaveObserver, _sync_file, _sync_directory
 from .protocol import RpcError
 from .server import BridgeServer
+from .document import validate_native_archive
+from .assembly import open_document
 
 _running = None
 
@@ -36,6 +39,78 @@ def start():
     port_file.relative_to(root)
     controller = ModelController(root)
     manual_observer = None
+
+    def replace_working_document(source, recovery):
+        """Replace the single editor document without starting or focusing a window.
+
+        The observer calls this on the GUI thread after its revision check. A
+        private saveCopy preserves even discarded unsaved edits for recovery.
+        After an explicit Save As, the document's newly saved path becomes the
+        working file. The observer checks that path and its saved hash first.
+        """
+        validate_native_archive(source)
+        document = controller._require()
+        recovery.mkdir(parents=True, exist_ok=False)
+        backup = recovery / "before.FCStd"
+        document.saveCopy(str(backup))
+        if not backup.is_file() or not backup.stat().st_size:
+            raise RuntimeError("Could not preserve the current editing document")
+        _sync_file(backup)
+        target = Path(document.FileName).resolve()
+        old_saved = recovery / "saved.FCStd"
+        if target.is_file():
+            shutil.copyfile(target, old_saved)
+            _sync_file(old_saved)
+        _sync_directory(recovery)
+        _sync_directory(recovery.parent)
+        # Atomic byte replacement keeps the path stable across every revision.
+        incoming = target.with_name("." + target.name + "." + recovery.name + ".incoming")
+        with incoming.open("wb") as stream:
+            stream.write(source.read_bytes())
+            stream.flush()
+            os.fsync(stream.fileno())
+        camera = None
+        try:
+            camera = Gui.getDocument(document.Name).activeView().getCameraOrientation()
+        except Exception:
+            pass
+        App.closeDocument(document.Name)
+        controller.document = None
+        try:
+            os.replace(incoming, target)
+            _sync_directory(target.parent)
+            # The target comes only from the observed native document, never a
+            # caller-supplied path. This also supports explicit Save As files.
+            controller.document = open_document(App, target, hidden=execution_mode != "manual")
+            controller._recompute_document()
+            controller._assert_valid()
+            controller._show()
+            if camera is not None:
+                try:
+                    Gui.getDocument(controller.document.Name).activeView().setCameraOrientation(camera.Q)
+                except Exception:
+                    pass
+            return controller.document
+        except Exception:
+            if controller.document is not None:
+                App.closeDocument(controller.document.Name)
+                controller.document = None
+            # Restore the full in-memory preimage, including unsaved geometry.
+            # Keep dirty state and the recovery copy if reopening itself fails.
+            shutil.copyfile(backup, target)
+            try:
+                # A user's unfinished edit can be temporarily invalid geometry.
+                # Recovery must restore it without imposing publication checks.
+                controller.document = open_document(App, target, hidden=execution_mode != "manual")
+                manual_observer.document = controller.document
+                # Opening the recovery copy normally clears FreeCAD's modified
+                # flag. Restore it so closing the window still asks to save the
+                # user's unfinished edits after a failed replacement.
+                Gui.getDocument(controller.document.Name).setModified(manual_observer.dirty)
+            finally:
+                if old_saved.is_file():
+                    shutil.copyfile(old_saved, target)
+            raise
 
     def dispatch(method, params):
         nonlocal manual_observer
@@ -69,7 +144,8 @@ def start():
         if method == "start_manual_watch":
             document = controller._require()
             if manual_observer is None:
-                manual_observer = ManualSaveObserver(root, document, lambda message: App.Console.PrintError(message + "\n"))
+                manual_observer = ManualSaveObserver(root, document, lambda message: App.Console.PrintError(message + "\n"),
+                                                     params.get("baseVersionId"), replace_working_document)
                 App.addDocumentObserver(manual_observer)
                 QtCore.QCoreApplication.instance().aboutToQuit.connect(manual_observer.close)
                 _running["manual_observer"] = manual_observer
@@ -121,8 +197,12 @@ def start():
     timer.setInterval(20)
     timer.timeout.connect(server.poll)
     timer.start()
+    editor_timer = QtCore.QTimer()
+    editor_timer.setInterval(150)
+    editor_timer.timeout.connect(lambda: manual_observer.poll() if manual_observer is not None else None)
+    editor_timer.start()
     server.start(port_file)
-    _running = {"server": server, "timer": timer, "controller": controller}
+    _running = {"server": server, "timer": timer, "editor_timer": editor_timer, "controller": controller}
     App.Console.PrintMessage("DSH FreeCAD bridge ready on loopback port %d\n" % server.port)
     return _running
 

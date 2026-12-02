@@ -13,6 +13,7 @@ import { durableWrite, syncDirectory } from './files.js';
 import { assemblyDefinition, assemblyId, assemblyPlacement, assertAssembly, assertAssemblyResult, assertGeometryReference } from './assembly.js';
 import { assertDrawingInspection, drawingFile, drawingFormat, DrawingPublicationDeferredError, executeDrawing, recoverDrawings, validateDrawingInput } from './drawing.js';
 import { assertPartDesignInspection, evaluateDimension, validateAdditionalFeature, validatePartDesign } from './part-design.js';
+import { readEditorState, readEditorReceipt, sendEditorReplacement, synchronizationIntent, waitEditorReceipt, type EditorReceipt } from './editor-sync.js';
 
 export { VersionStore } from './store.js';
 export type { EditorRecord, JobRecord, ModelEvent } from './store.js';
@@ -28,6 +29,7 @@ export interface ServiceOptions {
   /** Injection points for tests, never exposed by the plugin config. */
   launch?: (options: LaunchOptions) => Promise<Bridge>;
   manualPollMs?: number;
+  editorSyncTimeoutMs?: number;
 }
 const defaults: BracketParameters = { width: 40, depth: 30, height: 30, thickness: 4, holeDiameter: 5 };
 const digest = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
@@ -56,9 +58,10 @@ interface TaskInput {
 interface Publication {
   schemaVersion: 1; version: StoredVersion; expectedCurrent: string | null; advance: boolean;
   previewSha256: string; inspectionSha256: string;
-  context: { jobId: string; eventKind: 'agent' | 'manual' | 'import'; editId?: string; saveId?: string };
+  context: { jobId: string; eventKind: 'agent' | 'manual' | 'import'; editId?: string; saveId?: string;
+    forceConflict?: boolean; staleEditorSave?: boolean };
 }
-interface SavedSnapshot { schemaVersion: 1; saveId: string; createdAt: string; modelSha256: string }
+interface SavedSnapshot { schemaVersion: 1; saveId: string; createdAt: string; modelSha256: string; baseVersionId?: string; revision?: number }
 class PublicationDeferredError extends Error {
   constructor(cause: unknown) { super(`Validated result is saved and will be recovered after restarting DSH: ${message(cause)}`, { cause }); }
 }
@@ -508,7 +511,12 @@ export class FreeCadService {
     return JSON.parse(await readFile(this.store.get(sessionId, versionId).previewPath, 'utf8')) as PreviewScene;
   }
   async listEditors(sessionId: string): Promise<EditorRecord[]> {
-    await this.admit(sessionId); return this.store.listEditors(sessionId);
+    await this.admit(sessionId);
+    for (const editor of this.store.listEditors(sessionId)) {
+      try { await this.refreshEditor(editor); }
+      catch (error) { this.store.updateEditor(sessionId, editor.editId, { lastError: message(error) }); }
+    }
+    return this.store.listEditors(sessionId);
   }
   async listJobs(sessionId: string): Promise<JobRecord[]> {
     await this.admit(sessionId); return this.store.listJobs(sessionId);
@@ -523,54 +531,79 @@ export class FreeCadService {
     this.active.get(job.jobId)?.abort(new Error('Task cancelled by user'));
     return this.store.getJob(sessionId, jobId);
   }
-  async selectCurrent(sessionId: string, versionId: string, expectedCurrentVersionId: string | null): Promise<ModelVersion> {
+  async selectCurrent(sessionId: string, versionId: string, expectedCurrentVersionId: string | null, expectedEditorRevision?: number): Promise<ModelVersion> {
     await this.admit(sessionId);
-    const selected = this.store.selectCurrent(sessionId, versionId, expectedCurrentVersionId);
-    for (const editor of this.store.listEditors(sessionId)) {
-      if (editor.modelId === selected.modelId && editor.baseVersionId === versionId) {
-        this.store.updateEditor(sessionId, editor.editId, { advance: true, expectedCurrentVersionId: versionId });
+    await this.syncEditors();
+    const version = this.store.get(sessionId, versionId);
+    if (this.modelLocks.has(version.modelId) || this.editorLocks.has(version.modelId)) throw new Error('模型正在处理，请等待完成后再选择保存的结果。');
+    this.editorLocks.add(version.modelId);
+    try {
+      if (this.store.current(sessionId, version.modelId) !== expectedCurrentVersionId) throw new Error('Current version changed; refresh before choosing a version');
+      if (this.store.listEditors(sessionId).some(editor => editor.modelId === version.modelId && editor.pendingSync)) {
+        throw new Error('FreeCAD 正在同步之前选择的结果，请稍后再试。');
       }
-    }
-    return selected;
+      const editor = this.activeEditor(sessionId, version.modelId);
+      if (editor) {
+        if (expectedEditorRevision === undefined) throw new Error('请刷新 FreeCAD 编辑状态后再选择结果，避免覆盖新的手动修改。');
+        return await this.track(this.replaceEditor(editor, version, expectedCurrentVersionId, expectedEditorRevision, false));
+      }
+      const selected = this.store.selectCurrent(sessionId, versionId, expectedCurrentVersionId);
+      return selected;
+    } finally { this.editorLocks.delete(version.modelId); }
   }
 
   async openEditor(sessionId: string, versionId: string): Promise<EditorRecord> {
     await this.admit(sessionId);
+    await this.syncEditors();
     const parent = this.store.get(sessionId, versionId);
     if (this.editorLocks.has(parent.modelId)) throw new Error('An editor is already opening for this model');
+    if (this.modelLocks.has(parent.modelId)) throw new Error('模型正在处理，请完成后再打开 FreeCAD。');
+    const existing = this.activeEditor(sessionId, parent.modelId)
+      ?? this.store.listEditors(sessionId).filter(editor => editor.modelId === parent.modelId).at(-1);
+    if (existing?.pendingSync) throw new Error('FreeCAD 上一次同步尚未确认，请等待结果恢复后再打开。');
+    if (existing && existing.state !== 'closed') return existing;
+    const currentId = this.store.current(sessionId, parent.modelId);
+    if (currentId !== versionId) throw new Error('请先将此历史版本设为当前模型，再打开 FreeCAD 编辑。');
     this.editorLocks.add(parent.modelId);
-    const operation = this.launchEditor(parent);
+    const operation = this.launchEditor(parent, existing);
     return this.track(operation).finally(() => this.editorLocks.delete(parent.modelId));
   }
 
-  private async launchEditor(parent: StoredVersion): Promise<EditorRecord> {
-    const editId = randomUUID();
-    const workspace = join(this.dataDir, 'editors', editId);
+  private async launchEditor(parent: StoredVersion, existing?: EditorRecord): Promise<EditorRecord> {
+    const editId = existing?.editId ?? randomUUID();
+    const workspace = existing?.workspace ?? join(this.dataDir, 'editors', editId);
     const expectedCurrentVersionId = this.store.current(parent.sessionId, parent.modelId);
     const record: EditorRecord = { editId, sessionId: parent.sessionId, modelId: parent.modelId,
       baseVersionId: parent.versionId, expectedCurrentVersionId, advance: expectedCurrentVersionId === parent.versionId,
-      workspace, createdAt: new Date().toISOString(), state: 'opening' };
+      workspace, createdAt: existing?.createdAt ?? new Date().toISOString(), state: 'opening',
+      loadedVersionId: parent.versionId, modelSha256: parent.modelSha256 };
     const jobId = randomUUID();
     const controller = new AbortController();
     this.store.startJob(jobId, parent.sessionId, { modelId: parent.modelId, baseVersionId: parent.versionId, operation: 'open-editor' });
-    this.store.putEditor(record);
+    if (existing) this.store.updateEditor(parent.sessionId, editId, { ...record, revision: undefined, dirty: undefined,
+      pendingSync: undefined, lastError: undefined });
+    else this.store.putEditor(record);
     let bridge: Bridge | undefined;
     let handedOff = false;
     try {
       const bytes = await this.sourceBytes(parent);
       await mkdir(workspace, { recursive: true });
       const path = join(workspace, 'model.FCStd');
-      await durableWrite(path, bytes);
+      const stagedPath = join(workspace, `${randomUUID()}.FCStd`);
+      await durableWrite(stagedPath, bytes);
+      await rename(stagedPath, path);
+      await syncDirectory(workspace);
       bridge = await (this.options.launch ?? launchBridge)({ executable: await this.executable(controller.signal),
         bridgeDir: this.bridgeDir, jobDir: workspace, mode: 'manual' });
       handedOff = true;
       if (!bridge.detach) throw new Error('FreeCAD bridge does not support independent manual editors');
       await bridge.call('open_document', { path });
-      await bridge.call('start_manual_watch');
+      await bridge.call('start_manual_watch', { baseVersionId: parent.versionId });
       // Once the observer is installed this is a user-owned editing session.
       // Detach removes cancellation hooks; neither disposal nor a later task may kill it.
       await bridge.detach();
       this.store.updateEditor(parent.sessionId, editId, { state: 'open' });
+      await this.refreshEditor(this.store.getEditor(parent.sessionId, editId));
       this.store.finishJob(jobId, 'completed');
       return this.store.getEditor(parent.sessionId, editId);
     } catch (error) {
@@ -581,6 +614,115 @@ export class FreeCadService {
       if (handedOff) await bridge?.detach?.().catch(() => undefined);
       else await bridge?.close().catch(() => undefined);
     }
+  }
+
+  private activeEditor(sessionId: string, modelId: string): EditorRecord | undefined {
+    const editors = this.store.listEditors(sessionId).filter(editor => editor.modelId === modelId && editor.state !== 'closed');
+    if (editors.length > 1) throw new Error('此模型有多个旧版 FreeCAD 窗口，请先保存并关闭多余窗口，再继续同步。');
+    return editors[0];
+  }
+
+  private async refreshEditor(editor: EditorRecord): Promise<EditorRecord> {
+    const state = await readEditorState(editor);
+    if (!state) return editor;
+    return this.store.updateEditor(editor.sessionId, editor.editId, { state: state.state,
+      ...(state.revision === undefined ? {} : { revision: state.revision }),
+      ...(state.dirty === undefined ? {} : { dirty: state.dirty }),
+      ...(state.modelSha256 === undefined ? {} : { modelSha256: state.modelSha256 }),
+      ...(state.error ? { lastError: state.error } : {}) });
+  }
+
+  private async finishEditorSync(editor: EditorRecord, receipt: EditorReceipt): Promise<ModelVersion | null> {
+    const pending = editor.pendingSync!;
+    if (receipt.status !== 'applied') {
+      this.store.updateEditor(editor.sessionId, editor.editId, { pendingSync: undefined,
+        lastError: receipt.error ?? 'FreeCAD 中的手动内容已变化，请查看冲突并重新选择要保存的结果。' });
+      await this.refreshEditor(this.store.getEditor(editor.sessionId, editor.editId));
+      return null;
+    }
+    if ((receipt.versionId ?? receipt.baseVersionId) !== pending.versionId || receipt.revision === undefined || receipt.modelSha256 === undefined) {
+      throw new Error('FreeCAD synchronization receipt is missing the saved model identity');
+    }
+    const version = this.store.get(editor.sessionId, pending.versionId);
+    if (receipt.modelSha256 !== version.modelSha256 || !Number.isSafeInteger(receipt.revision) || receipt.revision <= pending.expectedRevision) {
+      throw new Error('FreeCAD synchronization receipt does not match the saved model');
+    }
+    const current = this.store.current(editor.sessionId, editor.modelId);
+    if (current !== pending.expectedCurrentVersionId) {
+      // A recovered GUI receipt is evidence of what is open, never permission to overwrite a newer head.
+      // Release the old intent so a fresh user choice can reconcile both sides using the latest CAS values.
+      this.store.updateEditor(editor.sessionId, editor.editId, { loadedVersionId: version.versionId, baseVersionId: version.versionId,
+        revision: receipt.revision, modelSha256: receipt.modelSha256, dirty: false, advance: false,
+        expectedCurrentVersionId: current, pendingSync: undefined,
+        lastError: 'FreeCAD 已加载结果，但当前模型在同步期间发生变化；请重新选择要保留的结果。' });
+      await this.refreshEditor(this.store.getEditor(editor.sessionId, editor.editId));
+      return null;
+    }
+    const selected = this.store.completeEditorSync(editor.sessionId, editor.editId, pending.commandId, receipt.revision, receipt.modelSha256);
+    await this.refreshEditor(this.store.getEditor(editor.sessionId, editor.editId));
+    return selected;
+  }
+
+  private async replaceEditor(initial: EditorRecord, version: StoredVersion, expectedCurrentVersionId: string | null,
+    expectedRevision: number, automatic: boolean): Promise<ModelVersion> {
+    const editor = await this.refreshEditor(initial);
+    if (editor.pendingSync) throw new Error('FreeCAD 上一次同步尚未确认，请等待同步完成。');
+    if (editor.state !== 'open' || editor.revision === undefined || editor.dirty === undefined || !editor.modelSha256) {
+      throw new Error('FreeCAD 编辑窗口尚未支持同步。请保存并关闭该窗口，再从模型预览重新打开。');
+    }
+    if (editor.revision !== expectedRevision) throw new Error('FreeCAD 中的手动内容已变化，请刷新后重新选择要保存的结果。');
+    if (!automatic && editor.dirty && version.versionId === expectedCurrentVersionId) {
+      throw new Error('FreeCAD 还有未保存的手动修改。请先在 FreeCAD 保存，待预览更新后再选择保留手动结果。');
+    }
+    if (automatic && (editor.dirty || editor.baseVersionId !== expectedCurrentVersionId
+      || editor.modelSha256 !== this.store.get(editor.sessionId, editor.baseVersionId).modelSha256)) {
+      throw new Error('检测到手动修改与 Agent 结果冲突，请选择保留手动结果或 Agent 结果。');
+    }
+    if (this.store.current(editor.sessionId, editor.modelId) !== expectedCurrentVersionId) throw new Error('Current version changed; refresh before choosing a version');
+    const bytes = await this.sourceBytes(version);
+    const pendingSync = synchronizationIntent(version.versionId, expectedCurrentVersionId, expectedRevision,
+      automatic, this.options.editorSyncTimeoutMs ?? 8000);
+    const pending = this.store.updateEditor(editor.sessionId, editor.editId, { pendingSync });
+    // Persist intent before publishing a command: an applied GUI replacement remains recoverable even if DSH exits before SQLite commits.
+    await sendEditorReplacement(pending, bytes, version.modelSha256);
+    const receipt = await waitEditorReceipt(pending);
+    if (!receipt) {
+      const error = 'FreeCAD 尚未确认同步，结果已保留；请等待编辑窗口响应后重试。';
+      this.store.updateEditor(editor.sessionId, editor.editId, { lastError: error });
+      throw new Error(error);
+    }
+    const selected = await this.finishEditorSync(pending, receipt);
+    if (!selected) throw new Error(this.store.getEditor(editor.sessionId, editor.editId).lastError);
+    return selected;
+  }
+
+  private async recoverEditorSync(editor: EditorRecord): Promise<boolean> {
+    if (!editor.pendingSync) return true;
+    const receipt = await readEditorReceipt(editor);
+    if (receipt) {
+      await this.finishEditorSync(editor, receipt);
+      return true;
+    }
+    // A crash before command publication cannot have changed the GUI. An expired command is left for the GUI to reject and acknowledge.
+    if (Date.now() > Date.parse(editor.pendingSync.expiresAt)) {
+      const commandPath = join(editor.workspace, 'commands', `${editor.pendingSync.commandId}.json`);
+      if (editor.state === 'closed') {
+        // A closed observer cannot apply a late command; retain its file for diagnostics but exclude it from future launches.
+        await rename(commandPath, `${commandPath}.expired`).catch(error => {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        });
+        this.store.updateEditor(editor.sessionId, editor.editId, { pendingSync: undefined,
+          lastError: 'FreeCAD 在确认同步前已关闭，结果已保留，请重新选择要保存的版本。' });
+        return true;
+      }
+      try { await stat(commandPath); }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+        this.store.updateEditor(editor.sessionId, editor.editId, { pendingSync: undefined, lastError: '上一次同步在发出前中断，模型结果已保留，请重新选择。' });
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Saved snapshots are durable even while DSH is stopped. Only these bytes are imported. */
@@ -596,16 +738,10 @@ export class FreeCadService {
   private async scanEditors(): Promise<void> {
     for (const editor of this.store.listEditors()) {
       if (this.disposed) break;
-      if (this.deferredEditors.has(editor.editId)) continue;
+      if (this.deferredEditors.has(editor.editId) || this.editorLocks.has(editor.modelId)) continue;
       try {
-        try {
-          const state = JSON.parse(await readFile(join(editor.workspace, 'editor-state.json'), 'utf8')) as { state: string; error?: string; pid?: number };
-          let next = state.state === 'closed' ? 'closed' : state.state === 'error' ? 'error' : 'open';
-          if (typeof state.pid === 'number' && Number.isSafeInteger(state.pid) && state.pid > 0 && next !== 'closed') {
-            try { process.kill(state.pid, 0); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') next = 'closed'; }
-          }
-          this.store.updateEditor(editor.sessionId, editor.editId, { state: next as EditorRecord['state'], ...(state.error ? { lastError: state.error } : {}) });
-        } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+        await this.refreshEditor(editor);
+        if (!await this.recoverEditorSync(this.store.getEditor(editor.sessionId, editor.editId))) continue;
         let entries: string[];
         try { entries = await readdir(join(editor.workspace, 'saves')); }
         catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; throw error; }
@@ -614,7 +750,9 @@ export class FreeCadService {
           if (this.store.getSaveResult(editor.editId, saveId) || this.deferredSaves.has(`${editor.editId}/${saveId}`)) continue;
           try {
             const snapshot = JSON.parse(await readFile(join(editor.workspace, 'saves', saveId, 'snapshot.json'), 'utf8')) as SavedSnapshot;
-            if (snapshot.schemaVersion !== 1 || snapshot.saveId !== saveId || !/^[a-f0-9]{64}$/.test(snapshot.modelSha256) || !Number.isFinite(Date.parse(snapshot.createdAt))) throw new Error('Invalid manual save manifest');
+            if (snapshot.schemaVersion !== 1 || snapshot.saveId !== saveId || !/^[a-f0-9]{64}$/.test(snapshot.modelSha256) || !Number.isFinite(Date.parse(snapshot.createdAt))
+              || (snapshot.baseVersionId !== undefined && !uuidPattern.test(snapshot.baseVersionId))
+              || (snapshot.revision !== undefined && (!Number.isSafeInteger(snapshot.revision) || snapshot.revision < 0))) throw new Error('Invalid manual save manifest');
             saves.push(snapshot);
           } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
@@ -634,12 +772,14 @@ export class FreeCadService {
   }
 
   private async importManualSave(editor: EditorRecord, save: SavedSnapshot): Promise<void> {
+    const staleEditorSave = save.baseVersionId !== undefined && save.baseVersionId !== (editor.loadedVersionId ?? editor.baseVersionId);
+    const baseVersionId = staleEditorSave ? save.baseVersionId! : editor.baseVersionId;
     const jobId = randomUUID();
     const jobDir = join(this.dataDir, 'jobs', jobId);
     const versionId = randomUUID();
     const controller = new AbortController();
     this.active.set(jobId, controller);
-    this.store.startJob(jobId, editor.sessionId, { modelId: editor.modelId, baseVersionId: editor.baseVersionId, operation: 'manual-save' });
+    this.store.startJob(jobId, editor.sessionId, { modelId: editor.modelId, baseVersionId, operation: 'manual-save' });
     let bridge: Bridge | undefined;
     let published = false;
     try {
@@ -658,12 +798,15 @@ export class FreeCadService {
       const preview = await bridge.call<PreviewScene>('preview', { modelId: editor.modelId, versionId });
       assertPreview(preview, editor.modelId, versionId, inspection);
       controller.signal.throwIfAborted();
-      const parent = this.store.get(editor.sessionId, editor.baseVersionId);
+      const parent = this.store.get(editor.sessionId, baseVersionId);
+      if (parent.modelId !== editor.modelId) throw new Error('Manual save base belongs to another model');
       await this.publishFiles({ modelId: editor.modelId, versionId, sessionId: editor.sessionId,
-        parentVersionId: editor.baseVersionId, title: parent.title, source: 'manual', createdAt: save.createdAt, inspection,
+        parentVersionId: baseVersionId, title: parent.title, source: 'manual', createdAt: save.createdAt, inspection,
         ...(parent.presentationTurn === undefined ? {} : { presentationTurn: parent.presentationTurn }) },
         bytes, preview, jobDir, editor.expectedCurrentVersionId, editor.advance,
-        { jobId, eventKind: 'manual', editId: editor.editId, saveId: save.saveId }, controller.signal);
+        { jobId, eventKind: 'manual', editId: editor.editId, saveId: save.saveId,
+          ...(staleEditorSave ? { staleEditorSave: true } : {}),
+          ...((staleEditorSave || !editor.advance) ? { forceConflict: true } : {}) }, controller.signal);
       published = true;
     } catch (error) {
       if (!published && !(error instanceof PublicationDeferredError)) {
@@ -736,6 +879,7 @@ export class FreeCadService {
       operation: input.partDesign ? 'create-part' : input.assembly ? 'create-assembly' : input.assemblyEdit ? 'edit-assembly' : input.importedFrom ? 'import' : input.operation ? input.operation.kind : input.parent ? 'change-hole' : 'create-bracket' });
     let bridge: Bridge | undefined;
     let committed = false;
+    let ownsEditorLock = false;
     try {
       const source = input.parent ? await this.sourceBytes(input.parent) : undefined;
       const executable = await this.executable(signal);
@@ -824,13 +968,30 @@ export class FreeCadService {
       const preview = await bridge!.call<PreviewScene>('preview', { modelId: input.modelId, versionId });
       assertPreview(preview, input.modelId, versionId, inspection);
       signal.throwIfAborted();
-      const version = await this.publishFiles({ modelId: input.modelId, versionId, sessionId: input.sessionId,
+      await this.syncEditors();
+      const editors = this.store.listEditors(input.sessionId).filter(editor => editor.modelId === input.modelId && editor.state !== 'closed');
+      const editor = editors[0];
+      const hadConflict = this.store.hasUnresolvedConflict(input.modelId);
+      if (editor && !this.editorLocks.has(input.modelId)) { this.editorLocks.add(input.modelId); ownsEditorLock = true; }
+      let version = await this.publishFiles({ modelId: input.modelId, versionId, sessionId: input.sessionId,
         parentVersionId: input.parent?.versionId ?? null, title: input.title, createdAt: new Date().toISOString(),
         source: input.importedFrom ? 'import' : 'agent', inspection,
         ...(input.importedFrom ? { importedFrom: input.importedFrom } : {}),
         ...(input.presentationTurn === undefined ? {} : { presentationTurn: input.presentationTurn }) }, await readFile(modelPath), preview, jobDir, expectedCurrent, advance,
-        { jobId, eventKind: input.importedFrom ? 'import' : 'agent' }, signal);
+        { jobId, eventKind: input.importedFrom ? 'import' : 'agent', ...(editor ? { forceConflict: true } : {}) }, signal);
       committed = true;
+      if (editor && ownsEditorLock && editors.length === 1 && !hadConflict && advance
+        && this.store.current(input.sessionId, input.modelId) === expectedCurrent) {
+        try {
+          const live = await this.refreshEditor(editor);
+          if (live.revision === undefined) throw new Error('请保存并关闭旧版 FreeCAD 编辑窗口，再从当前模型重新打开以启用同步。');
+          version = await this.replaceEditor(live, this.store.get(input.sessionId, versionId), expectedCurrent, live.revision, true);
+        } catch (error) {
+          this.store.updateEditor(editor.sessionId, editor.editId, { lastError: message(error) });
+          // Valid Agent output is retained as a pending choice. Never report the old editor as synchronized.
+          version = this.store.publicVersion(this.store.get(input.sessionId, versionId));
+        }
+      }
       return version;
     } catch (error) {
       if (!committed && !(error instanceof PublicationDeferredError)) this.store.finishJob(jobId, signal.aborted ? 'cancelled' : 'failed', message(error));
@@ -839,6 +1000,7 @@ export class FreeCadService {
     } finally {
       await bridge?.close().catch(() => undefined);
       this.active.delete(jobId);
+      if (ownsEditorLock) this.editorLocks.delete(input.modelId);
       if (committed) await rm(join(jobDir, 'model.FCStd'), { force: true }).catch(() => undefined);
     }
   }

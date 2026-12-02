@@ -1,7 +1,7 @@
-import { useEffect, useState, useSyncExternalStore } from 'react';
+import { useEffect, useId, useState, useSyncExternalStore } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client';
-import type { ReferenceInsert, TokenSpan } from '@deepseek-ai/dsh-client-ui-conversation/client';
+import type { InputActions, ReferenceInsert, TokenSpan } from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import type {} from '@deepseek-ai/dsh-client-ui-input-trigger/client';
@@ -12,12 +12,14 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import type { GeometryReference, ModelVersion, PreviewScene, ModelCapabilities, ModelExport } from '../../contracts/src/index.js';
 import { ModelViewer } from '../../viewer/src/ModelViewer.js';
 import { CadIcon, useCadStyles } from '../../viewer/src/ui.js';
-import { referenceLabel } from '../../viewer/src/selection.js';
-import { modelAddress, parseModelAddress, parseReference, REFERENCE_SOURCE, referenceClipboard, selectionDiff, serializeReference } from './references.js';
+import { modelAddress, parseModelAddress, parseReference, REFERENCE_SOURCE, referenceClipboard } from './references.js';
 import { modelTurnDefinition, type PublishedModel } from './turn-models.js';
 import { validatePreview } from './preview.js';
 import { WorkspaceState } from './workspace.js';
 import { historyModelsForTurn } from './history.js';
+import { displayedVersion, parseWorkingModelAddress, workingModelAddress, workingModelsForTurn } from './working-model.js';
+import { installComposerSelection } from './composer-draft.js';
+import type { SelectionUpdateResult } from './composer-selection.js';
 import { DrawingClient } from './drawings.js';
 import { DrawingCard } from './DrawingCard.js';
 import { PartDetails } from './PartDetails.js';
@@ -30,14 +32,15 @@ export const inject = ['slots', 'connection', 'sessions', 'conversation', 'uiCon
 interface SessionApi {
   id: string;
   preview(versionId: string, signal: AbortSignal): Promise<PreviewScene>;
-  open(versionId: string): void;
+  open(versionId: string, working?: boolean, modelId?: string): void;
   edit(versionId: string): Promise<void>;
-  select(version: ModelVersion, expectedCurrentVersionId: string | null): Promise<void>;
+  select(version: ModelVersion, expectedCurrentVersionId: string | null, expectedEditorRevision?: number): Promise<void>;
   formats(): Promise<ModelCapabilities>;
   export(versionId: string, format: string): Promise<void>;
   workspace: WorkspaceState;
   drawings: DrawingClient;
   insert(reference: ReferenceInsert, span: TokenSpan): boolean;
+  updateSelection(next: readonly GeometryReference[], expectedDraftRev: number, actions: InputActions): Promise<SelectionUpdateResult>;
 }
 interface ClientInjected { cad: SessionApi }
 type TailProps = PropsRuntime<'conversation.chat.turnTail'> & ClientInjected;
@@ -46,12 +49,14 @@ type SidebarProps = PropsRuntime<'sidebar.right.pane.tab'> & ClientInjected;
 type ComposerFace = Pick<TailProps, 'useInput' | 'inputActions'>;
 interface ModelCardProps extends ComposerFace {
   cad: SessionApi;
-  model: Pick<PublishedModel, 'versionId' | 'title'>;
+  model: Pick<PublishedModel, 'versionId' | 'title'> & Partial<Pick<PublishedModel, 'modelId'>>;
   expanded?: boolean;
+  binding?: 'working' | 'snapshot';
 }
 
-export function ModelCard({ cad, model, expanded = false, useInput, inputActions }: ModelCardProps) {
+export function ModelCard({ cad, model, expanded = false, binding = 'working', useInput, inputActions }: ModelCardProps) {
   useCadStyles();
+  const conflictGroupId = useId();
   const [scene, setScene] = useState<PreviewScene | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -61,62 +66,58 @@ export function ModelCard({ cad, model, expanded = false, useInput, inputActions
   const [exporting, setExporting] = useState(false);
   const [exportFormats, setExportFormats] = useState<string[] | null>(null);
   const [exportFormat, setExportFormat] = useState('fcstd');
-  const [choice, setChoice] = useState<{ version: ModelVersion; expected: string | null } | null>(null);
+  const [choice, setChoice] = useState<{ version: ModelVersion; expected: string | null; editorRevision?: number } | null>(null);
+  const [restoreChoice, setRestoreChoice] = useState<{ version: ModelVersion; expected: string | null; editorRevision?: number } | null>(null);
+  const [messageSnapshot, setMessageSnapshot] = useState(false);
   const history = useSyncExternalStore(cad.workspace.subscribe, cad.workspace.getSnapshot, cad.workspace.getSnapshot);
-  const version = history.versions.find(item => item.versionId === model.versionId);
+  const snapshot = binding === 'snapshot' || messageSnapshot;
+  const version = displayedVersion(model, history.versions, snapshot);
+  const versionId = version?.versionId ?? model.versionId;
+  const modelId = version?.modelId ?? model.modelId;
+  const current = history.versions.find(item => item.modelId === modelId && item.isCurrent);
   const title = version?.title ?? model.title;
   const assembly = version?.inspection.kind === 'assembly' ? version.inspection.assembly : undefined;
   const partDesign = version?.inspection.partDesign;
-  const unresolved = version && history.versions.some(item => item.modelId === version.modelId && item.publication === 'conflict' && !item.conflictResolved);
-  const canResolve = version && unresolved && (version.isCurrent || (version.publication === 'conflict' && !version.conflictResolved));
-  const editorError = history.editors.find(editor => editor.baseVersionId === model.versionId && editor.lastError)?.lastError;
+  const editor = history.editors.find(item => item.modelId === modelId && (item.state === 'open' || item.state === 'opening'));
+  const conflicts = history.versions.filter(item => item.modelId === modelId && item.publication === 'conflict' && !item.conflictResolved
+    && !(editor?.pendingSync?.automatic && editor.pendingSync.versionId === item.versionId));
+  const candidates = conflicts.length ? history.versions.filter(item => item.modelId === modelId && (item.isCurrent || conflicts.includes(item))) : [];
+  const editorError = editor?.lastError ?? (!editor ? history.editors.find(item => item.modelId === modelId && item.state === 'error')?.lastError : undefined);
+  const synchronizing = Boolean(editor?.pendingSync);
   const input = useInput((state) => state);
   const nativeReferences = input.occurrences.flatMap((occurrence) => {
     if (occurrence.source !== REFERENCE_SOURCE) return [];
     const reference = parseReference(occurrence.ref);
     return reference ? [reference] : [];
   });
-  const selected = nativeReferences.filter((reference) => reference.versionId === model.versionId);
+  const selected = nativeReferences.filter((reference) => reference.modelId === modelId && reference.versionId === versionId);
+  const previousReferences = nativeReferences.filter(reference => reference.modelId === modelId && reference.versionId !== versionId);
 
   useEffect(() => { setNotice(null); }, [input.draftRev]);
+  useEffect(() => { if (!snapshot) setRestoreChoice(null); }, [snapshot]);
+  useEffect(() => {
+    if (editor?.dirty && choice && (choice.version.source === 'manual' || choice.version.isCurrent) && !choosing) setChoice(null);
+  }, [editor?.dirty, choice, choosing]);
 
   useEffect(() => {
     const abort = new AbortController();
     setScene(null);
     setFailure(null);
-    cad.preview(model.versionId, abort.signal).then((result) => {
+    cad.preview(versionId, abort.signal).then((result) => {
       if (!abort.signal.aborted) setScene(result);
     }).catch((error: unknown) => {
       if (!abort.signal.aborted) setFailure(error instanceof Error ? error.message : '模型预览加载失败');
     });
     return () => abort.abort();
-  }, [cad, model.versionId, attempt]);
+  }, [cad, versionId, attempt]);
 
   const changeSelection = (next: GeometryReference[]) => {
     if (input.phase !== 'plain' && input.phase !== 'claimed') {
       setNotice('消息正在提交，请稍后再选择模型。');
       return;
     }
-    const diff = selectionDiff(nativeReferences, next);
-    if (diff.remove.length > 0) {
-      // The published host API cannot remove a chip by occurrence identity. Do not
-      // make the canvas look deselected while sending the old geometry reference.
-      setNotice('请先在输入框删除对应的模型引用，再选择新对象。高亮会随引用同步更新。');
-      return;
-    }
-    for (const reference of diff.add) {
-      const ref = serializeReference(reference);
-      const insertion = inputActions.captureInsertion();
-      const applied = cad.insert({ source: REFERENCE_SOURCE, ref, label: referenceLabel(reference), clipboardText: referenceClipboard(ref) }, {
-        ...insertion, start: insertion.end,
-      });
-      if (!applied) {
-        setNotice('输入框状态已变化，未添加引用。请重新点选。');
-        return;
-      }
-    }
-    setNotice(null);
-    inputActions.persistDraft();
+    void cad.updateSelection(next, input.draftRev, inputActions).then(result => setNotice(result.message ?? null))
+      .catch((error: unknown) => setNotice(error instanceof Error ? error.message : '引用更新失败，请重新点选。'));
   };
 
   return <section aria-label={title} className="fc-ui fc-card" data-expanded={expanded}>
@@ -128,17 +129,19 @@ export function ModelCard({ cad, model, expanded = false, useInput, inputActions
           <div className="fc-meta">
             <span>{assembly ? `装配 · ${assembly.instances.length} 个零件 · ${assembly.solver.status === 'solved' && assembly.solver.code === 0 ? '已求解' : '求解需检查'}` : version?.source === 'manual' ? '人工保存' : version?.source === 'import' ? '导入模型' : partDesign ? '参数化模型' : 'FreeCAD'}</span>
             <span aria-hidden="true">·</span>
-            <span>固定版本 <span className="fc-version">{model.versionId.slice(0, 8)}</span></span>
-            {version?.isCurrent && <span className="fc-current">当前版本</span>}
+            <span>{snapshot ? '历史快照' : '工作模型'} <span className="fc-version">{versionId.slice(0, 8)}</span></span>
+            {!snapshot && version?.isCurrent && <span className="fc-current">当前版本</span>}
           </div>
         </div>
       </div>
       <div className="fc-actions">
-        <button className="fc-button" type="button" disabled={openingEditor} onClick={() => {
+        {!snapshot && <button className="fc-button" type="button" disabled={openingEditor || synchronizing} onClick={() => {
           setOpeningEditor(true); setNotice(null);
-          void cad.edit(model.versionId).then(() => setNotice('已打开独立的 FreeCAD 编辑窗口。保存后将自动同步为新版本。')).catch((error: unknown) => setNotice(error instanceof Error ? error.message : '编辑窗口打开失败')).finally(() => setOpeningEditor(false));
-        }}><CadIcon name={openingEditor ? 'spinner' : 'edit'} />{openingEditor ? '正在打开…' : '在 FreeCAD 中编辑'}</button>
-        {!expanded && <button className="fc-button" type="button" onClick={() => cad.open(model.versionId)}><CadIcon name="expand" />放大预览</button>}
+          void cad.edit(versionId).then(() => setNotice('已打开工作模型。在 FreeCAD 保存后，此预览会自动更新。')).catch((error: unknown) => setNotice(error instanceof Error ? error.message : '编辑窗口打开失败')).finally(() => setOpeningEditor(false));
+        }}><CadIcon name={openingEditor ? 'spinner' : 'edit'} />{openingEditor ? '正在打开…' : '在 FreeCAD 中编辑'}</button>}
+        {!expanded && <button className="fc-button" type="button" onClick={() => cad.open(versionId, !snapshot, modelId)}><CadIcon name="expand" />放大预览</button>}
+        {snapshot ? <button className="fc-button fc-button--quiet" type="button" disabled={binding === 'snapshot' && !modelId} onClick={() => binding === 'snapshot' ? cad.open(versionId, true, modelId) : setMessageSnapshot(false)}>返回工作模型</button> : versionId !== model.versionId && <button className="fc-button fc-button--quiet" type="button" onClick={() => setMessageSnapshot(true)}>此消息版本</button>}
+        {snapshot && version && !version.isCurrent && <button className="fc-button fc-button--quiet" type="button" disabled={choosing || synchronizing} onClick={() => setRestoreChoice({ version, expected: current?.versionId ?? null, editorRevision: editor?.revision })}>将此版本设为工作模型</button>}
         <button className="fc-button" type="button" aria-expanded={Boolean(exportFormats)} disabled={exporting} onClick={() => {
           if (exportFormats) { setExportFormats(null); return; }
           setExporting(true); setNotice(null);
@@ -149,8 +152,27 @@ export function ModelCard({ cad, model, expanded = false, useInput, inputActions
         }}><CadIcon name={exporting ? 'spinner' : 'download'} />{exporting ? '正在处理…' : '导出'}<CadIcon name="chevron" size={12} /></button>
       </div>
     </div>
+    {snapshot && <p className="fc-message"><CadIcon name="info" size={14} />正在查看此消息保存的历史快照。手动保存会更新工作模型。</p>}
+    {snapshot && restoreChoice && <fieldset className="fc-conflict-choice" disabled={choosing || synchronizing}>
+      <legend>使用历史版本作为工作模型</legend>
+      <p>将当前工作模型切换为 {restoreChoice.version.versionId.slice(0, 8)}，FreeCAD 和预览会一起更新。历史记录仍会保留。</p>
+      {editor?.dirty && <p>此操作会放弃 FreeCAD 中尚未保存的修改，内部备份仍会保留。若要保留这些修改，请先保存，再重新确认。</p>}
+      <div className="fc-actions"><button className="fc-button fc-button--primary" type="button" disabled={choosing || synchronizing} onClick={() => {
+        setChoosing(true); setNotice(null);
+        void cad.select(restoreChoice.version, restoreChoice.expected, restoreChoice.editorRevision).then(() => {
+          setRestoreChoice(null); setMessageSnapshot(false);
+          if (binding === 'snapshot') cad.open(restoreChoice.version.versionId, true, restoreChoice.version.modelId);
+          setNotice('已将此历史版本保存为工作模型，FreeCAD 和预览已同步。');
+        }).catch((error: unknown) => {
+          setRestoreChoice(null); setNotice(error instanceof Error ? error.message : '工作模型保存失败'); void cad.workspace.refresh();
+        }).finally(() => setChoosing(false));
+      }}><CadIcon name={choosing ? 'spinner' : 'check'} size={14} />{choosing ? '正在保存并同步…' : editor?.dirty ? '放弃未保存修改，使用此版本' : '确认使用此版本'}</button>
+      <button className="fc-button fc-button--quiet" type="button" disabled={choosing || synchronizing} onClick={() => setRestoreChoice(null)}>取消</button></div>
+    </fieldset>}
+    {!snapshot && synchronizing && <p role="status" className="fc-message"><CadIcon name="spinner" size={14} />正在同步 FreeCAD 工作文件…</p>}
+    {!snapshot && editor?.dirty && !synchronizing && <p role="status" className="fc-message"><CadIcon name="edit" size={14} />FreeCAD 中有未保存的修改，保存后会更新此预览。</p>}
     {exportFormats && <div role="group" aria-label="导出此模型版本" className="fc-export">
-      <span className="fc-export-caption">下载此固定版本</span>
+      <span className="fc-export-caption">下载当前显示的版本</span>
       <span className="fc-select-wrap">
         <select className="fc-select" aria-label="导出格式" value={exportFormat} disabled={exporting} onChange={event => setExportFormat(event.target.value)}>
           {exportFormats.map(format => <option key={format} value={format}>{format.toUpperCase()}</option>)}
@@ -158,34 +180,34 @@ export function ModelCard({ cad, model, expanded = false, useInput, inputActions
       </span>
       <button className="fc-button fc-button--primary" type="button" disabled={exporting || !exportFormat} onClick={() => {
         setExporting(true); setNotice(null);
-        void cad.export(model.versionId, exportFormat).then(() => { setNotice('已生成此版本的导出文件并开始下载。'); setExportFormats(null); })
+        void cad.export(versionId, exportFormat).then(() => { setNotice('已生成此版本的导出文件并开始下载。'); setExportFormats(null); })
           .catch((error: unknown) => setNotice(error instanceof Error ? error.message : '导出失败')).finally(() => setExporting(false));
       }}><CadIcon name={exporting ? 'spinner' : 'download'} size={14} />{exporting ? '正在导出…' : '下载文件'}</button>
       <button className="fc-button fc-button--quiet" type="button" disabled={exporting} onClick={() => setExportFormats(null)}>取消</button>
     </div>}
-    {failure ? <div role="alert" className="fc-state fc-state--error"><CadIcon name="alert" size={26} /><p>{failure}</p><button className="fc-button fc-button--outline" type="button" onClick={() => setAttempt((value) => value + 1)}>重试加载</button></div> : scene ?
-      <ModelViewer scene={scene} selection={selected} onSelectionChange={changeSelection} selectionRemovalAvailable={false} height={expanded ? 'min(65vh, 650px)' : 320} /> :
+    {failure ? <div role="alert" className="fc-state fc-state--error"><CadIcon name="alert" size={26} /><p>{failure}</p><button className="fc-button fc-button--outline" type="button" onClick={() => setAttempt((value) => value + 1)}>重试加载</button></div> : scene?.versionId === versionId ?
+      <ModelViewer scene={scene} selection={selected} onSelectionChange={changeSelection} selectionRemovalAvailable height={expanded ? 'min(65vh, 650px)' : 320} /> :
       <div role="status" className="fc-state"><CadIcon name="spinner" size={24} /><p>正在加载模型…</p></div>}
-    {partDesign && <PartDetails key={model.versionId} design={partDesign} />}
+    {partDesign && <PartDetails key={versionId} design={partDesign} />}
     <p className="fc-footer" data-selected={selected.length > 0}><CadIcon name={selected.length ? 'check' : 'cursor'} size={14} />{selected.length ? `已引用 ${selected.length} 个几何对象。输入修改要求后发送。` : '点选零件、面或边，添加到当前对话引用。'}</p>
-    {canResolve && <div className="fc-conflict">
-      <span>有并发修改，选择接下来使用的版本。</span>
-      <button className="fc-button fc-button--outline" type="button" disabled={choosing}
-        onClick={() => setChoice({ version, expected: history.versions.find(item => item.modelId === version.modelId && item.isCurrent)?.versionId ?? null })}>
-        {version.isCurrent ? '保留此版本' : '使用这个版本'}
-      </button>
-    </div>}
-    {choice && <div role="group" aria-label="选择后续工作版本" className="fc-conflict">
-      <span>继续使用这个版本？其他版本仍保留。</span>
-      <div className="fc-actions"><button className="fc-button fc-button--primary" type="button" disabled={choosing} onClick={() => {
+    {previousReferences.length > 0 && <p role="status" className="fc-message"><CadIcon name="info" size={14} /><span>输入框中有 {previousReferences.length} 个引用属于其他版本，不会自动替换为新几何。<button className="fc-button fc-button--quiet" type="button" onClick={() => cad.open(previousReferences[0]!.versionId)}>查看引用版本</button></span></p>}
+    {!snapshot && candidates.length > 0 && <fieldset className="fc-conflict-choice" disabled={choosing || synchronizing}>
+      <legend>Agent 与手动修改发生冲突</legend>
+      <p>选择一个结果保存到同一份工作文件，FreeCAD 和此预览将一起更新。</p>
+      <div className="fc-conflict-options">{candidates.map(candidate => <label key={candidate.versionId} className="fc-conflict-option">
+        <input type="radio" name={conflictGroupId} value={candidate.versionId} disabled={editor?.dirty && (candidate.source === 'manual' || candidate.isCurrent)} checked={choice?.version.versionId === candidate.versionId} onChange={() => setChoice({ version: candidate, expected: current?.versionId ?? null, editorRevision: editor?.revision })} />
+        <span><strong>{candidate.source === 'manual' ? '手动修改' : candidate.source === 'import' ? '导入模型' : 'Agent 修改'}</strong><span>{candidate.versionId.slice(0, 8)}{candidate.isCurrent ? ' · 当前预览' : ''}{editor?.dirty && (candidate.source === 'manual' || candidate.isCurrent) ? ' · 请先保存' : ''}</span></span>
+      </label>)}</div>
+      {editor?.dirty && <p>FreeCAD 还有未保存的修改。如需保留手动修改，请先在 FreeCAD 保存，再选择保存后的手动结果。保存 Agent 结果会放弃未保存的手动修改，内部备份仍会保留。</p>}
+      <button className="fc-button fc-button--primary" type="button" disabled={!choice || choosing || synchronizing || (editor?.dirty && (choice.version.source === 'manual' || choice.version.isCurrent)) || !candidates.some(candidate => candidate.versionId === choice.version.versionId)} onClick={() => {
+        if (!choice) return;
         setChoosing(true); setNotice(null);
-        void cad.select(choice.version, choice.expected).then(() => setChoice(null))
-          .catch((error: unknown) => setNotice(error instanceof Error ? error.message : '版本选择失败'))
+        void cad.select(choice.version, choice.expected, choice.editorRevision).then(() => { setChoice(null); setNotice('已保存所选结果，FreeCAD 和预览使用同一份工作模型。'); })
+          .catch((error: unknown) => { setChoice(null); setNotice(error instanceof Error ? error.message : '工作模型保存失败'); void cad.workspace.refresh(); })
           .finally(() => setChoosing(false));
-      }}>确认使用此版本</button>
-      <button className="fc-button fc-button--quiet" type="button" disabled={choosing} onClick={() => setChoice(null)}>取消</button></div>
-    </div>}
-    {editorError && <p role="alert" className="fc-message fc-message--error"><CadIcon name="alert" size={14} />人工保存未同步：{editorError}</p>}
+      }}><CadIcon name={choosing ? 'spinner' : 'check'} size={14} />{choosing ? '正在保存并同步…' : editor?.dirty && choice?.version.source === 'agent' ? '放弃未保存修改，保存 Agent 结果' : '保存所选结果'}</button>
+    </fieldset>}
+    {!snapshot && editorError && <p role="alert" className="fc-message fc-message--error"><CadIcon name="alert" size={14} />工作模型尚未同步：{editorError}</p>}
     {notice && <p role="status" className="fc-message"><CadIcon name="info" size={14} />{notice}</p>}
   </section>;
 }
@@ -193,20 +215,29 @@ export function ModelCard({ cad, model, expanded = false, useInput, inputActions
 function ModelTail(props: TailProps) {
   const source = props.turn.data.source('freecad');
   const data = useSyncExternalStore(source.subscribe, source.getSnapshot, source.getSnapshot);
-  const models = data?.models.filter((model) => model.sessionId === props.cad.id) ?? [];
+  const allModels = data?.models.filter((model) => model.sessionId === props.cad.id) ?? [];
+  const models = workingModelsForTurn(allModels);
   const snapshot = useSyncExternalStore(props.cad.workspace.subscribe, props.cad.workspace.getSnapshot, props.cad.workspace.getSnapshot);
-  const versionKeys = models.map((model) => model.versionId).join('\n');
+  const versionKeys = allModels.map((model) => model.versionId).join('\n');
   useEffect(() => { props.cad.workspace.markRepresented(versionKeys ? versionKeys.split('\n') : []); }, [props.cad, versionKeys]);
   const additional = historyModelsForTurn(props.turn.turn, models, snapshot.versions, snapshot.representedVersions);
   if (!models.length && !additional.length) return null;
-  return <div>{[...models, ...additional].map((model) => <ModelCard key={model.versionId} model={model} cad={props.cad} useInput={props.useInput} inputActions={props.inputActions} />)}</div>;
+  return <div>{[...models, ...additional].map((model) => <ModelCard key={model.modelId} model={model} cad={props.cad} useInput={props.useInput} inputActions={props.inputActions} />)}</div>;
 }
 
 function ModelSidebar(props: SidebarProps) {
   const { tab } = props.useTabInfo();
+  const history = useSyncExternalStore(props.cad.workspace.subscribe, props.cad.workspace.getSnapshot, props.cad.workspace.getSnapshot);
+  const working = parseWorkingModelAddress(tab.navigation.address);
   const address = parseModelAddress(tab.navigation.address);
+  if (working) {
+    if (working.sessionId !== props.cad.id) return <p role="alert">模型地址与当前会话不匹配。</p>;
+    const version = history.versions.find(item => item.modelId === working.modelId && item.isCurrent);
+    if (!version) return <p role={history.error ? 'alert' : 'status'}>{history.error ?? '正在加载工作模型…'}</p>;
+    return <div className="fc-sidebar"><ModelCard key={tab.navigation.address} expanded cad={props.cad} model={version} useInput={props.useInput} inputActions={props.inputActions} /></div>;
+  }
   if (!address || address.sessionId !== props.cad.id) return <p role="alert">模型地址与当前会话不匹配。</p>;
-  return <div className="fc-sidebar"><ModelCard expanded cad={props.cad} model={{ versionId: address.versionId, title: 'FreeCAD 模型' }} useInput={props.useInput} inputActions={props.inputActions} /></div>;
+  return <div className="fc-sidebar"><ModelCard key={tab.navigation.address} expanded binding="snapshot" cad={props.cad} model={{ versionId: address.versionId, title: 'FreeCAD 模型' }} useInput={props.useInput} inputActions={props.inputActions} /></div>;
 }
 
 function DrawingTail(props: TailProps) {
@@ -232,6 +263,7 @@ function DrawingSidebar(props: SidebarProps) {
 export function apply(ctx: Context): void {
   // Host and browser have different Connection faces under the same Cordis key.
   const connection = ctx.connection as unknown as ConnectionHandle;
+  const composerSelection = installComposerSelection(ctx);
   const sessions = new Map<string, SessionApi>();
   const sessionApi = (sessionId: string): SessionApi => {
     const previous = sessions.get(sessionId);
@@ -274,17 +306,22 @@ export function apply(ctx: Context): void {
         setTimeout(() => URL.revokeObjectURL(url), 30_000);
       },
       async edit(versionId) { await request('freecad/open-editor', { sessionId, versionId }); await workspace.refresh(); },
-      async select(version, expectedCurrentVersionId) { await request('freecad/select-current', { sessionId, versionId: version.versionId, expectedCurrentVersionId }); await workspace.refresh(); },
+      async select(version, expectedCurrentVersionId, expectedEditorRevision) { await request('freecad/select-current', { sessionId, versionId: version.versionId, expectedCurrentVersionId, expectedEditorRevision }); await workspace.refresh(); },
       async preview(versionId, signal) {
         const response = await connection.rpc.call('/api', 'freecad/preview', { sessionId, versionId }, signal);
         if (!response.ok) throw new Error(response.error.message);
         return validatePreview(response.value, versionId);
       },
-      open(versionId) { ctx.sidebarRight.openResource(modelAddress(sessionId, versionId)); },
+      open(versionId, working = false, modelId) {
+        const version = workspace.getSnapshot().versions.find(item => item.versionId === versionId);
+        const identity = modelId ?? version?.modelId;
+        ctx.sidebarRight.openResource(working && identity ? workingModelAddress(sessionId, identity) : modelAddress(sessionId, versionId));
+      },
       insert(reference, span) {
         const scope = ctx.sessions.scope(sessionId as SessionId);
         return scope ? ctx.conversation.input.for(scope).insertReference(reference, span) : false;
       },
+      updateSelection(next, expectedDraftRev, actions) { return composerSelection.update(sessionId, next, expectedDraftRev, actions); },
     };
     sessions.set(sessionId, api);
     return api;
@@ -324,7 +361,7 @@ export function apply(ctx: Context): void {
     id: ID,
     kind: 'freecad',
     patterns: ['dsh-resource://freecad/session/**'],
-    canOpen: (address) => parseModelAddress(address) !== null,
+    canOpen: (address) => parseModelAddress(address) !== null || parseWorkingModelAddress(address) !== null,
     title: () => 'FreeCAD 模型',
     priority: 'extension',
   }));

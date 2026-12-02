@@ -8,6 +8,14 @@ const drawingReport = resolve(root, process.env.DSH_DRAWING_REPORT ?? '.test-out
 const partsReport = resolve(root, process.env.DSH_PARTS_REPORT ?? '.test-output/parts-integration-latest.json');
 const server = createServer(async (request, response) => {
   try {
+    if (request.url === '/working-model-fixture.json') {
+      const report = JSON.parse(await readFile(resolve(root, '.test-output/stage4-integration-latest.json'), 'utf8'));
+      const variants = await Promise.all(['original', 'manual', 'agent'].map(async key => ({
+        version: report[key], scene: JSON.parse(await readFile(resolve(report.dataDir, 'versions', report[key].versionId, 'preview.json'), 'utf8')),
+      })));
+      response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+      response.end(JSON.stringify(variants)); return;
+    }
     const part = /^\/native-part\/(plate|edited|enclosure|enclosureEdited)(-preview)?\.json$/.exec(request.url ?? '');
     if (part) {
       const latest = JSON.parse(await readFile(partsReport, 'utf8'));
