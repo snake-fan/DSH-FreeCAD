@@ -1,0 +1,14 @@
+"""Launch with a private profile and DSH_FREECAD_* environment variables."""
+
+import os
+import sys
+
+bridge_root = os.environ.get("DSH_FREECAD_PYTHON_PATH")
+if not bridge_root:
+    bridge_root = os.path.dirname(os.path.abspath(__file__))
+if bridge_root not in sys.path:
+    sys.path.insert(0, bridge_root)
+
+from freecad_bridge.app import start
+
+start()

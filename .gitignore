@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.runtime/
+.dsh-freecad/
+.test-output/
+test-results/
+playwright-report/
+__pycache__/
+*.pyc
+*.tgz
+.DS_Store
